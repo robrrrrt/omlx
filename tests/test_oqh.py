@@ -1838,9 +1838,15 @@ def test_oqh_build_writes_trellis_tensors_that_load(
     switch_gram = oq._OQGramCollector.switch_gram
     emit = writer.OqhWriter._emit
 
+    factor_rotated = quantize.factor_rotated
+
     def record_factor(grams, signs):
         batches.append(grams.shape[0])
         return factor(grams, signs)
+
+    def record_factor_rotated(g):
+        batches.append(g.shape[0])
+        return factor_rotated(g)
 
     def record_gram(self, name, first, stop):
         base, role = targets.expert_projection(name)
@@ -1855,6 +1861,7 @@ def test_oqh_build_writes_trellis_tensors_that_load(
 
     monkeypatch.setattr(oq, "_OQE_REFINE_EXPERT_BYTES", 1)
     monkeypatch.setattr(quantize, "factor", record_factor)
+    monkeypatch.setattr(quantize, "factor_rotated", record_factor_rotated)
     monkeypatch.setattr(oq._OQGramCollector, "switch_gram", record_gram)
     monkeypatch.setattr(writer.OqhWriter, "_emit", record_emit)
     oq.quantize_oq_streaming(
@@ -1868,9 +1875,14 @@ def test_oqh_build_writes_trellis_tensors_that_load(
     )
     assert set(batches) == {1}
     assert bool(ranges) == moe
-    for begin, end in zip(ranges[::2], ranges[1::2], strict=True):
-        assert begin == ("capture", *end[1:])
-        assert end[0] == "finish"
+    captured = [r[1:] for r in ranges if r[0] == "capture"]
+    assert captured == [r[1:] for r in ranges if r[0] == "finish"]
+    open_ranges = 0
+    depths = []
+    for kind, *_ in ranges:
+        open_ranges += 1 if kind == "capture" else -1
+        depths.append(open_ranges)
+    assert max(depths, default=0) == (2 if moe else 0)
     built = json.loads((out / "config.json").read_text())
     assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
     install_load_hook()

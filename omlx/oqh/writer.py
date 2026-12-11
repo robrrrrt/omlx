@@ -16,6 +16,7 @@ import json
 import math
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import numpy as np
@@ -26,6 +27,7 @@ from . import quantize, targets
 _MIN_TILES = 16384
 _HELPER_MIN_TILES = 65536
 _PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+_PREFETCH = ThreadPoolExecutor(1)
 
 
 def _complete_header(path) -> dict | None:
@@ -279,23 +281,25 @@ class OqhWriter:
                     *self.shapes[down][-2:],
                 )
             )
+        plans = []
         for path, key_path, weights, shared_isign, n, k in jobs:
             restored = []
+            saved = []
             saved_ranges = ()
             if self._range_root is not None:
                 directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
                 saved_ranges = sorted(directory.glob("[0-9]*.safetensors"))
-            for saved in saved_ranges:
-                header = _complete_header(saved)
+            for saved_path in saved_ranges:
+                header = _complete_header(saved_path)
                 if header is None:
-                    raise ValueError(f"Incomplete oQh range checkpoint: {saved}")
+                    raise ValueError(f"Incomplete oQh range checkpoint: {saved_path}")
                 metadata = header["__metadata__"]
                 code = self.specs[key_path]["code"]
                 if metadata != {"path": path, "code": code, "total": str(n_exp)}:
                     raise ValueError(
-                        f"oQh range checkpoint differs from the plan: {saved}"
+                        f"oQh range checkpoint differs from the plan: {saved_path}"
                     )
-                first = int(saved.stem)
+                first = int(saved_path.stem)
                 count = header["tq_words"]["shape"][0]
                 rot_in = quantize.rot_in_for(k)
                 expected = {
@@ -315,19 +319,15 @@ class OqhWriter:
                     for name, (shape, dtype) in expected.items()
                 ):
                     raise ValueError(
-                        f"oQh range checkpoint has incompatible tensors: {saved}"
+                        f"oQh range checkpoint has incompatible tensors: {saved_path}"
                     )
                 stop = first + count
                 if first < 0 or stop > n_exp or (restored and first < restored[-1][1]):
                     raise ValueError(
-                        f"Overlapping or out-of-range oQh checkpoint: {saved}"
+                        f"Overlapping or out-of-range oQh checkpoint: {saved_path}"
                     )
                 restored.append((first, stop))
-                tensors = {
-                    name: np.array(value) for name, value in mx.load(str(saved)).items()
-                }
-                self._merge(path, code, True, shared_isign, n_exp, first, tensors)
-                self.total_tiles -= (stop - first) * n * k // 256
+                saved.append((saved_path, first, stop))
             remaining = []
             for begin, end in collector.expert_ranges(owner, n_exp, k, n):
                 cursor = begin
@@ -339,18 +339,48 @@ class OqhWriter:
                     cursor = min(end, stop)
                 if cursor < end:
                     remaining.append((cursor, end))
+            plans.append((path, key_path, weights, shared_isign, n, k, saved, remaining))
+        work = [
+            (key_path, k, a, b)
+            for _, key_path, _, _, _, k, _, remaining in plans
+            for a, b in remaining
+        ]
+        pending = self._prefetch(collector, owner, work, 0)
+        index = 0
+        for path, key_path, weights, shared_isign, n, k, saved, remaining in plans:
+            code = self.specs[key_path]["code"]
+            for saved_path, first, stop in saved:
+                tensors = {
+                    name: np.array(value)
+                    for name, value in mx.load(str(saved_path)).items()
+                }
+                self._merge(path, code, True, shared_isign, n_exp, first, tensors)
+                self.total_tiles -= (stop - first) * n * k // 256
             for a, b in remaining:
+                u, ub, dead = pending.result()
+                index += 1
+                pending = self._prefetch(collector, owner, work, index)
+                key = self.scheme.rotation(key_path, k)[0]
                 self._start(
                     path,
                     weights(a, b),
-                    collector.switch_gram(owner, a, b),
+                    None,
                     key_path,
-                    {},
+                    {key: (mx.array(u), mx.array(ub), dead)},
                     experts=True,
                     shared_isign=shared_isign,
                     span=(a, n_exp),
                 )
                 self._step_while(1)
+
+    def _prefetch(self, collector, owner, work, index):
+        if index == len(work):
+            return None
+        key_path, k, a, b = work[index]
+        key = self.scheme.rotation(key_path, k)[0]
+        grams = collector.switch_gram(owner, a, b).reshape(-1, k, k)
+        g = quantize.rotated_grams(grams, quantize.negative_signs(key, k))
+        return _PREFETCH.submit(quantize.factor_rotated, g)
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
