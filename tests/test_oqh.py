@@ -71,6 +71,21 @@ def _rel(a, b):
     return (mx.abs(a - b).max() / mx.abs(b).max()).item()
 
 
+@pytest.mark.parametrize("code", codes.SPEC)
+def test_array_state_decode_matches_metal(code):
+    rng = np.random.default_rng(21)
+    states = mx.array(rng.integers(0, 2**32, (3, 64), dtype=np.uint32))
+    bits = codes.SPEC[code].get("F", 0)
+    fine = sum(
+        rng.integers(0, 1 << bits, (3, 64), dtype=np.uint32) << (4 * lane)
+        for lane in range(4)
+    )
+    fine = mx.array(fine)
+    assert mx.array_equal(
+        encode.values_array(states, fine, code), encode.values(states, fine, code)
+    ).item()
+
+
 def _signs(key, n):
     return mx.array(fmt.make_signs(key, n)).astype(mx.float32)
 

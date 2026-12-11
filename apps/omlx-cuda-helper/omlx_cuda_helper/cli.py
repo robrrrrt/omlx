@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import logging
 import signal
 import sys
@@ -167,12 +168,24 @@ def main(argv: list[str] | None = None) -> int:
     remove.add_argument("node_id")
     remove.set_defaults(run=unpair)
 
+    quant = commands.add_parser("quantize", help="build an oQh v2 checkpoint on CUDA")
+    quant.add_argument("source", type=Path)
+    quant.add_argument("output", type=Path)
+    quant.add_argument("--level", type=float, choices=(2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8), required=True)
+    quant.add_argument("--imatrix-cache", type=Path, required=True)
+    quant.add_argument("--samples", type=int, default=128)
+    quant.add_argument("--sequence-length", type=int, default=512)
+    quant.add_argument("--resume", action="store_true")
+    quant.set_defaults(run="quantize")
+
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=args.log_level.upper(),
         stream=sys.stderr,
         format="%(asctime)s %(levelname)s %(message)s",
     )
+    if args.run == "quantize":
+        return importlib.import_module(".quantize", __package__).run(args)
     return args.run(args)
 
 

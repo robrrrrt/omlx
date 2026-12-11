@@ -7064,7 +7064,9 @@ def _weighted_affine_quantize(w, group_size: int, bits: int, importance):
 
     refit = (
         _weighted_lsq_refit_metal
-        if group_size in (32, 64, 128) and mx.default_device() == mx.gpu
+        if group_size in (32, 64, 128)
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
         else _weighted_lsq_refit
     )
     best_scales, best_biases = refit(
@@ -7132,11 +7134,20 @@ _CODE_REFINE_KERNEL = None
 def _code_refine_kernel():
     global _CODE_REFINE_KERNEL
     if _CODE_REFINE_KERNEL is None:
-        _CODE_REFINE_KERNEL = mx.fast.metal_kernel(
+        cuda = mx.cuda.is_available()
+        source = _CODE_REFINE_SOURCE
+        if cuda:
+            source = (
+                source.replace("thread_position_in_grid.x", "blockIdx.x * blockDim.x + threadIdx.x")
+                .replace("const device float*", "const float*")
+                .replace("clamp(rint(target), 0.0f, qmax)", "fminf(fmaxf(rintf(target), 0.0f), qmax)")
+            )
+        factory = mx.fast.cuda_kernel if cuda else mx.fast.metal_kernel
+        _CODE_REFINE_KERNEL = factory(
             name="oqe_code_refine",
             input_names=["codes", "scales", "res", "hbb"],
             output_names=["out_codes", "out_delta"],
-            source=_CODE_REFINE_SOURCE,
+            source=source,
         )
     return _CODE_REFINE_KERNEL
 

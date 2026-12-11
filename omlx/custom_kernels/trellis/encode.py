@@ -28,6 +28,11 @@ import re
 import mlx.core as mx
 import numpy as np
 
+try:
+    from omlx_cuda_helper.trellis_search import search as _cuda_search
+except ImportError:
+    _cuda_search = None
+
 from . import codes
 
 UNIT = {
@@ -1118,6 +1123,10 @@ def search(targets: mx.array, code: str) -> tuple[mx.array, mx.array, mx.array]:
     values of split codes, 4 bits per lane), ``status`` ``[B]`` int32, 0 for a
     finished tile. B must not exceed ``chunk_tiles(code)``.
     """
+    if mx.cuda.is_available():
+        if _cuda_search is None:
+            raise RuntimeError("CUDA trellis search requires omlx-cuda-helper")
+        return tuple(mx.array(a) for a in _cuda_search(np.array(targets), code))
     launch = _launch(code)
     threads, b = launch["threads"], targets.shape[0]
     out = _search_kernel(code)(
@@ -1156,6 +1165,8 @@ def _decode_kernel(code: str):
 
 def values(states: mx.array, fine: mx.array, code: str) -> mx.array:
     """The decoded weights ``[B, 64, 4]`` of ``search`` states, in code units."""
+    if mx.cuda.is_available():
+        return values_array(states, fine, code)
     n = states.size
     out = _decode_kernel(code)(
         inputs=[states.reshape(-1), fine.reshape(-1), mx.array([n], mx.uint32)],
@@ -1165,6 +1176,30 @@ def values(states: mx.array, fine: mx.array, code: str) -> mx.array:
         output_dtypes=[mx.float32],
     )
     return out[0].reshape(-1, 64, 4)
+
+
+def values_array(states: mx.array, fine: mx.array, code: str) -> mx.array:
+    """Decode trellis states with backend-independent integer array operations."""
+    phase = mx.arange(states.shape[-1]) % 4
+    spec = codes.SPEC[code]
+    if spec["kind"] == "syav":
+        product = states * mx.array(codes.SYAV_K, mx.uint32)[phase]
+        word = (product & 0x87878787) * 0x11 + product
+    else:
+        product = states * mx.array(codes.STEP_K0, mx.uint32)[phase]
+        coarse = (product & 0x0F0F0F0F) + ((product >> 4) & 0x0F0F0F0F)
+        if spec["NN"] == 3:
+            coarse += (states * mx.array(codes.STEP_K1, mx.uint32)[phase]) & 0x0F0F0F0F
+        fine_word = (
+            (fine & 0xF)
+            | ((fine & 0xF0) << 4)
+            | ((fine & 0xF00) << 8)
+            | ((fine & 0xF000) << 12)
+        )
+        word = spec["SC"] * coarse + spec["DELTA"] * fine_word
+    shifts = mx.array([0, 8, 16, 24], mx.uint32)
+    decoded = ((word[..., None] >> shifts) & 0xFF).astype(mx.float32)
+    return (decoded - codes.CENTRE[code]) * UNIT[code]
 
 
 def _fine_words(fine: np.ndarray, bits: int) -> np.ndarray:

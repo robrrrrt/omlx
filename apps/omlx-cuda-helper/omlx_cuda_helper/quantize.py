@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Standalone CUDA entry point for the shared oMLX oQh v2 writer."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import platform
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import mlx.core as mx
+
+from omlx import __version__, oq
+from omlx.oqh import format as fmt
+
+from . import gpus, tensors
+
+logger = logging.getLogger(__name__)
+
+
+def _source_identity(source: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(source.glob("*.json")) + sorted(source.glob("*.safetensors")):
+        digest.update(path.name.encode())
+        if path.suffix == ".json":
+            digest.update(path.read_bytes())
+        else:
+            with path.open("rb") as stream:
+                size = int.from_bytes(stream.read(8), "little")
+                digest.update(stream.read(size))
+            stat = path.stat()
+            digest.update(str((stat.st_size, stat.st_mtime_ns)).encode())
+    return digest.hexdigest()
+
+
+def _write_record(path: Path, record: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(record, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def run(args: argparse.Namespace) -> int:
+    """Convert original weights using streamed calibration and the v2 writer."""
+    if not mx.cuda.is_available():
+        raise RuntimeError("Standalone quantization requires an MLX CUDA runtime")
+    if not oq.HAS_MLX:
+        raise RuntimeError("The oMLX quantization dependencies are not installed")
+    source, output = args.source.resolve(), args.output.resolve()
+    if not (source / "config.json").is_file():
+        raise ValueError(f"No source config.json under {source}")
+    if args.samples < 1 or args.sequence_length < 1:
+        raise ValueError("Calibration samples and sequence length must be positive")
+    if output == source or source in output.parents or output in source.parents:
+        raise ValueError("Source and output directories must not contain each other")
+    record_path = output.parent / f".{output.name}.job.json"
+    identity = {
+        "source": _source_identity(source),
+        "level": args.level,
+        "samples": args.samples,
+        "sequence_length": args.sequence_length,
+        "format_version": fmt.TRELLIS_VERSION,
+    }
+    if args.resume:
+        saved = json.loads(record_path.read_text())
+        if saved["identity"] != identity:
+            raise ValueError("Source or quantization settings changed since this job started")
+        if not fmt.is_unfinished_build(output):
+            raise ValueError("Output is not an unfinished oQh build")
+    elif output.exists() or record_path.exists():
+        raise ValueError("Output or job record exists; use --resume for an interrupted build")
+    else:
+        saved = {"identity": identity, "attempts": []}
+    tensors.check_backend()
+    mx.set_cache_limit(1 << 30)
+    args.imatrix_cache.parent.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    repository = Path(oq.__file__).resolve().parent.parent
+    revision = subprocess.run(
+        ["git", "-C", str(repository), "rev-parse", "HEAD"],
+        text=True, capture_output=True, check=False,
+    )
+    attempt = {
+        "started_unix": time.time(),
+        "omlx_version": __version__,
+        "omlx_commit": revision.stdout.strip() if revision.returncode == 0 else None,
+        "mlx_version": mx.__version__,
+        "system": platform.platform(),
+        "gpus": gpus.gpus(),
+        "status": "running",
+    }
+    saved["attempts"].append(attempt)
+    _write_record(record_path, saved)
+    interrupted = False
+
+    def stop(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    started = time.monotonic()
+
+    def progress(phase, percent, detail=""):
+        logger.info("%s", json.dumps({
+            "phase": phase, "percent": percent, "detail": detail,
+            "elapsed_seconds": round(time.monotonic() - started, 1),
+            "gpu_active_bytes": mx.get_active_memory(),
+            "gpu_peak_bytes": mx.get_peak_memory(),
+        }))
+
+    try:
+        oq.quantize_oq_streaming(
+            str(source), str(output), args.level,
+            progress_callback=progress,
+            text_only=True,
+            dtype="bfloat16",
+            preserve_mtp=False,
+            auto_proxy_sensitivity=False,
+            enhanced=True,
+            hadamard=True,
+            stream_calibration=True,
+            imatrix_cache_path=str(args.imatrix_cache),
+            imatrix_num_samples=args.samples,
+            imatrix_seq_length=args.sequence_length,
+        )
+        if fmt.checkpoint_version(output) != fmt.TRELLIS_VERSION:
+            raise RuntimeError("Conversion did not produce an oQh v2 checkpoint")
+        attempt["status"] = "complete"
+    except KeyboardInterrupt:
+        attempt["status"] = "interrupted"
+        return 143 if interrupted else 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if attempt["status"] == "running":
+            attempt["status"] = "failed"
+        attempt["ended_unix"] = time.time()
+        attempt["gpu_peak_bytes"] = mx.get_peak_memory()
+        _write_record(record_path, saved)
+    return 0
