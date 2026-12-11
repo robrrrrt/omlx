@@ -1884,7 +1884,7 @@ def test_oqh_build_writes_trellis_tensors_that_load(
     assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
 
 
-@pytest.mark.parametrize("level", [3, 8])
+@pytest.mark.parametrize("level", [2, 6])
 def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, level):
     from dataclasses import replace
 
@@ -1926,7 +1926,7 @@ def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, leve
         f"language_model.model.layers.2.mlp.switch_mlp.{proj}"
         for proj in ("gate_up_proj", "down_proj")
     }
-    if level == 8:
+    if level == 6:
         assert {spec["code"] for spec in entries.values()} == {"t6"}
     require_native(config)
     assert moe_offload_compatibility(out) == (True, "")
