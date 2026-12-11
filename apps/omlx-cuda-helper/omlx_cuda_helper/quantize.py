@@ -29,14 +29,10 @@ def _source_identity(source: Path) -> str:
     digest = hashlib.sha256()
     for path in sorted(source.glob("*.json")) + sorted(source.glob("*.safetensors")):
         digest.update(path.name.encode())
-        if path.suffix == ".json":
-            digest.update(path.read_bytes())
-        else:
-            with path.open("rb") as stream:
-                size = int.from_bytes(stream.read(8), "little")
-                digest.update(stream.read(size))
-            stat = path.stat()
-            digest.update(str((stat.st_size, stat.st_mtime_ns)).encode())
+        digest.update(str(path.stat().st_size).encode())
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8 << 20), b""):
+                digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -129,7 +125,7 @@ def run(args: argparse.Namespace) -> int:
     previous = signal.signal(signal.SIGTERM, stop)
     started = time.monotonic()
 
-    def progress(phase, percent, detail=""):
+    def progress(phase, percent, detail="", meta=None):
         logger.info(
             "%s",
             json.dumps(
@@ -137,6 +133,7 @@ def run(args: argparse.Namespace) -> int:
                     "phase": phase,
                     "percent": percent,
                     "detail": detail,
+                    "meta": meta or {},
                     "elapsed_seconds": round(time.monotonic() - started, 1),
                     "gpu_active_bytes": mx.get_active_memory(),
                     "gpu_peak_bytes": mx.get_peak_memory(),

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 
 import pytest
 from omlx_cuda_helper import quantize
@@ -12,6 +13,8 @@ def test_resume_after_calibration_interruption_checks_identity(tmp_path, monkeyp
     source = tmp_path / "source"
     source.mkdir()
     (source / "config.json").write_text('{"model_type": "flint"}')
+    weights = source / "model.safetensors"
+    weights.write_bytes(b"weights-v1")
     args = argparse.Namespace(
         source=source,
         output=tmp_path / "output",
@@ -37,6 +40,7 @@ def test_resume_after_calibration_interruption_checks_identity(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="interrupted calibration"):
         quantize.run(args)
     args.resume = True
+    os.utime(weights, (1, 1))
     with pytest.raises(RuntimeError, match="interrupted calibration"):
         quantize.run(args)
     saved = json.loads((tmp_path / ".output.job.json").read_text())
@@ -44,5 +48,10 @@ def test_resume_after_calibration_interruption_checks_identity(tmp_path, monkeyp
     assert [attempt["status"] for attempt in saved["attempts"]] == ["failed", "failed"]
     args.level = 6
     with pytest.raises(ValueError, match="settings changed"):
+        quantize.run(args)
+    args.level = 2
+    weights.write_bytes(b"weights-v2")
+    os.utime(weights, (1, 1))
+    with pytest.raises(ValueError, match="Source"):
         quantize.run(args)
     assert calls == [2, 2]
