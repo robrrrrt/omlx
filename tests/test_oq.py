@@ -3324,7 +3324,7 @@ class TestQuantizeChunked:
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
     def test_gram_collector_builds_per_expert_grams_in_chunks(self, monkeypatch):
-        monkeypatch.setattr("omlx.oq._OQE_REFINE_EXPERT_BYTES", 3 * 20 * 16 * 4)
+        monkeypatch.setattr("omlx.oq._OQE_REFINE_EXPERT_BYTES", 3 * 52 * 16 * 4)
         module = nn.Module()
         module.weight = mx.zeros((6, 8, 16))
         routes = mx.random.randint(0, 6, (2, 10, 2))

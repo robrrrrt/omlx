@@ -12149,11 +12149,17 @@ class _OQGramCollector(OQImatrixCollector):
         return parts[0]
 
     def expert_ranges(self, name: str, n_experts: int, in_dim: int, out_dim: int):
-        """Expert ranges whose Grams, gathered rows and weight copies fit the budget."""
+        """Expert ranges whose Grams, gathered rows and weight copies fit the budget.
+
+        Each expert also pays for the rotated Gram and factor of the next range,
+        which the oQh writer prepares while this one is searched.
+        """
         counts = np.bincount(self._merged_rows(name)[2], minlength=n_experts)
         first, used = 0, 0
         for e in range(n_experts):
-            rows = in_dim + int(counts[e]) + _OQE_REFINE_WEIGHT_COPIES * out_dim
+            rows = (
+                3 * in_dim + int(counts[e]) + _OQE_REFINE_WEIGHT_COPIES * out_dim
+            )
             cost = rows * in_dim * 4
             if e > first and used + cost > _OQE_REFINE_EXPERT_BYTES:
                 yield first, e

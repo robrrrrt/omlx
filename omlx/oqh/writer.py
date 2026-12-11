@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import numpy as np
@@ -23,6 +24,7 @@ from . import quantize, targets
 _MIN_TILES = 16384
 _HELPER_MIN_TILES = 65536
 _PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+_FACTOR_THREAD = ThreadPoolExecutor(1)
 
 
 def _complete_header(path) -> dict | None:
@@ -252,19 +254,39 @@ class OqhWriter:
                     *self.shapes[down][-2:],
                 )
             )
-        for path, key_path, weights, shared_isign, n, k in jobs:
-            for a, b in collector.expert_ranges(owner, n_exp, k, n):
-                self._start(
-                    path,
-                    weights(a, b),
-                    collector.switch_gram(owner, a, b),
-                    key_path,
-                    {},
-                    experts=True,
-                    shared_isign=shared_isign,
-                    span=(a, n_exp),
-                )
-                self._step_while(1)
+        work = [
+            (path, key_path, weights, shared_isign, k, a, b)
+            for path, key_path, weights, shared_isign, n, k in jobs
+            for a, b in collector.expert_ranges(owner, n_exp, k, n)
+        ]
+        pending = self._prefetch(collector, owner, work, 0)
+        for index, (path, key_path, weights, shared_isign, k, a, b) in enumerate(work):
+            u, ub, dead = pending.result()
+            factors = (mx.array(u), mx.array(ub), dead)
+            del u, ub
+            pending = self._prefetch(collector, owner, work, index + 1)
+            key = self.scheme.rotation(key_path, k)[0]
+            self._start(
+                path,
+                weights(a, b),
+                None,
+                key_path,
+                {key: factors},
+                experts=True,
+                shared_isign=shared_isign,
+                span=(a, n_exp),
+            )
+            self._step_while(1)
+
+    def _prefetch(self, collector, owner, work, index):
+        """Factor ``work[index]``'s Grams on a CPU thread while the GPU searches."""
+        if index == len(work):
+            return None
+        _, key_path, _, _, k, a, b = work[index]
+        key = self.scheme.rotation(key_path, k)[0]
+        grams = collector.switch_gram(owner, a, b).reshape(-1, k, k)
+        g = quantize.rotated_grams(grams, quantize.negative_signs(key, k))
+        return _FACTOR_THREAD.submit(quantize.factor_rotated, g)
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
