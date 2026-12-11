@@ -1884,6 +1884,97 @@ def test_oqh_build_writes_trellis_tensors_that_load(
     assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
 
 
+def test_oqh_factor_ahead_writes_the_same_bytes(tmp_path, monkeypatch):
+    config = {
+        "model_type": "qwen3_5_moe",
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "linear_num_value_heads": 8,
+        "linear_num_key_heads": 1,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "vocab_size": 64,
+        "full_attention_interval": 2,
+        "max_position_embeddings": 512,
+        "tie_word_embeddings": False,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "shared_expert_intermediate_size": 512,
+        "moe_intermediate_size": 512,
+    }
+    mx.random.seed(3)
+    source = qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(config))
+    source.set_dtype(mx.bfloat16)
+    src = tmp_path / "src"
+    src.mkdir()
+    mx.save_safetensors(
+        str(src / "model.safetensors"), dict(tree_flatten(source.parameters()))
+    )
+    (src / "config.json").write_text(json.dumps(config))
+    tokens = mx.array([[(7 * i + 3 + 5 * r) % 64 for i in range(48)] for r in range(4)])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "_OQE_REFINE_EXPERT_BYTES", 1)
+    events = []
+    switch_gram = oq._OQGramCollector.switch_gram
+    emit = writer.OqhWriter._emit
+    init = writer.OqhWriter.__init__
+
+    def record_gram(self, name, first, stop):
+        events.append(("capture", name, first))
+        return switch_gram(self, name, first, stop)
+
+    def record_emit(self, path, code, experts, shared_isign, total, first, tensors):
+        if experts:
+            events.append(("finish", path, first))
+        return emit(self, path, code, experts, shared_isign, total, first, tensors)
+
+    monkeypatch.setattr(oq._OQGramCollector, "switch_gram", record_gram)
+    monkeypatch.setattr(writer.OqhWriter, "_emit", record_emit)
+
+    def build(name, ahead):
+        def forced(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            self._ahead = ahead
+
+        monkeypatch.setattr(writer.OqhWriter, "__init__", forced)
+        events.clear()
+        out = tmp_path / name
+        oq.quantize_oq_streaming(
+            str(src),
+            str(out),
+            3,
+            hadamard=True,
+            imatrix_num_samples=4,
+            imatrix_seq_length=48,
+            imatrix_cache_path=str(tmp_path / "imatrix.npz"),
+            sensitivity_map_override={0: 1.0, 1: 2.0},
+        )
+        tensors = {}
+        for shard in sorted(out.glob("*.safetensors")):
+            tensors.update(mx.load(str(shard)))
+        return tensors, list(events)
+
+    plain, plain_events = build("plain", False)
+    ahead, ahead_events = build("ahead", True)
+    assert sorted(plain) == sorted(ahead)
+    for name in plain:
+        assert mx.array_equal(plain[name], ahead[name]).item(), name
+    open_ranges = depth = 0
+    for kind, *_ in ahead_events:
+        open_ranges += 1 if kind == "capture" else -1
+        depth = max(depth, open_ranges)
+    assert depth == 2
+    assert max(
+        sum(1 if k == "capture" else -1 for k, *_ in plain_events[: i + 1])
+        for i in range(len(plain_events))
+    ) == 1
+
+
 @pytest.mark.parametrize("level", [2, 6])
 def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, level):
     from dataclasses import replace
@@ -2071,7 +2162,8 @@ class _Interrupted(Exception):
     pass
 
 
-def test_writer_resumes_completed_expert_ranges(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ahead", [False, True], ids=["sync", "ahead"])
+def test_writer_resumes_completed_expert_ranges(tmp_path, monkeypatch, ahead):
     mx.random.seed(83)
     base = "language_model.model.layers.0.mlp.switch_mlp"
     modules = {
@@ -2084,7 +2176,7 @@ def test_writer_resumes_completed_expert_ranges(tmp_path, monkeypatch):
     plan = {"tensors": {name: {"code": "t3"} for name in modules}}
 
     class Collector:
-        def expert_ranges(self, owner, count, k, n):
+        def expert_ranges(self, owner, count, k, n, ahead=False):
             return [(0, 2), (2, 4), (4, 6)]
 
         def switch_gram(self, owner, first, stop):
@@ -2102,6 +2194,7 @@ def test_writer_resumes_completed_expert_ranges(tmp_path, monkeypatch):
             lambda done, total: None,
             resume=(directory / ".oqh-ranges").exists(),
         )
+        result._ahead = ahead
         result._experts(Collector(), "experts", list(modules.items()))
         result.finish()
         return mx.load(str(next(directory.glob("model-*.safetensors"))))

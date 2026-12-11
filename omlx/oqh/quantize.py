@@ -88,17 +88,28 @@ def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.nd
     like the weight's inputs and factored in float64 on the CPU. A dead input
     (zero diagonal) gets weight zero; an all-zero Gram stands for the identity.
     """
+    u, ub, dead = factor_rotated(rotated_grams(grams, ineg))
+    return mx.array(u), mx.array(ub), dead
+
+
+def rotated_grams(grams: mx.array, ineg: np.ndarray) -> np.ndarray:
+    """``grams [E, K, K]`` rotated like the weight's inputs and symmetrized."""
     k = grams.shape[-1]
     g = _rotate(grams.astype(mx.float32), ineg, rot_in_for(k))
     g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
-    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5)
+    return np.array((g + mx.swapaxes(g, -1, -2)) * 0.5)
+
+
+def factor_rotated(g: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``factor`` of already rotated Grams, in NumPy only (safe off the main thread)."""
+    k = g.shape[-1]
     parts = list(_POOL.map(_factor, list(g)))
     u = np.stack([p[0] for p in parts])
     dead = np.stack([p[1] for p in parts])
     nb = k // 16
     blocks = u.reshape(len(u), nb, 16, nb, 16)[:, np.arange(nb), :, np.arange(nb), :]
     ub = np.linalg.inv(np.transpose(blocks, (1, 0, 2, 3)).astype(np.float64))
-    return mx.array(u), mx.array(ub.astype(np.float32)), dead
+    return u, ub.astype(np.float32), dead
 
 
 def _row_scales(wr: mx.array) -> mx.array:

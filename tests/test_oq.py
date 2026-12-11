@@ -3353,6 +3353,10 @@ class TestQuantizeChunked:
         )
         # Weight copies of wide outputs count too: down projections split finer.
         assert len(list(collector.expert_ranges("experts", 6, 16, 8))) > len(ranges)
+        # Factoring one range ahead keeps its Gram and factor alive: smaller ranges.
+        assert len(list(collector.expert_ranges("experts", 6, 16, 0, ahead=True))) > len(
+            ranges
+        )
 
     def test_refine_writer_rewrites_a_shard_after_its_last_layer(self, tmp_path):
         w = mx.random.normal((8, 64))

@@ -12164,12 +12164,19 @@ class _OQGramCollector(OQImatrixCollector):
             parts = self.switch_rows[name] = [merged]
         return parts[0]
 
-    def expert_ranges(self, name: str, n_experts: int, in_dim: int, out_dim: int):
-        """Expert ranges whose Grams, gathered rows and weight copies fit the budget."""
+    def expert_ranges(
+        self, name: str, n_experts: int, in_dim: int, out_dim: int, ahead=False
+    ):
+        """Expert ranges whose Grams, gathered rows and weight copies fit the budget.
+
+        ``ahead`` also charges the next range's rotated Gram and factor, which a
+        writer that factors one range ahead keeps alive during this one.
+        """
         counts = np.bincount(self._merged_rows(name)[2], minlength=n_experts)
         first, used = 0, 0
+        gram_rows = (3 if ahead else 1) * in_dim
         for e in range(n_experts):
-            rows = in_dim + int(counts[e]) + _OQE_REFINE_WEIGHT_COPIES * out_dim
+            rows = gram_rows + int(counts[e]) + _OQE_REFINE_WEIGHT_COPIES * out_dim
             cost = rows * in_dim * 4
             if e > first and used + cost > _OQE_REFINE_EXPERT_BYTES:
                 yield first, e

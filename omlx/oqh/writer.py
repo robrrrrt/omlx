@@ -16,6 +16,7 @@ import json
 import math
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import numpy as np
@@ -26,6 +27,7 @@ from . import quantize, targets
 _MIN_TILES = 16384
 _HELPER_MIN_TILES = 65536
 _PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+_FACTOR_AHEAD = ThreadPoolExecutor(1, thread_name_prefix="oqh-factor")
 
 
 def _complete_header(path) -> dict | None:
@@ -89,6 +91,8 @@ class OqhWriter:
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
         self._resume = resume
+        # CPU factorization outlasts the CUDA search (pip OpenBLAS); on Metal it does not.
+        self._ahead = mx.cuda.is_available()
         self._range_root = (
             self.output / ".oqh-ranges" if self.output is not None else None
         )
@@ -280,6 +284,7 @@ class OqhWriter:
                     *self.shapes[down][-2:],
                 )
             )
+        work = []
         for path, key_path, weights, shared_isign, n, k in jobs:
             restored = []
             saved_ranges = ()
@@ -330,7 +335,9 @@ class OqhWriter:
                 self._merge(path, code, True, shared_isign, n_exp, first, tensors)
                 self.total_tiles -= (stop - first) * n * k // 256
             remaining = []
-            for begin, end in collector.expert_ranges(owner, n_exp, k, n):
+            for begin, end in collector.expert_ranges(
+                owner, n_exp, k, n, ahead=self._ahead
+            ):
                 cursor = begin
                 for first, stop in restored:
                     if stop <= cursor or first >= end:
@@ -340,18 +347,39 @@ class OqhWriter:
                     cursor = min(end, stop)
                 if cursor < end:
                     remaining.append((cursor, end))
-            for a, b in remaining:
-                self._start(
-                    path,
-                    weights(a, b),
-                    collector.switch_gram(owner, a, b),
-                    key_path,
-                    {},
-                    experts=True,
-                    shared_isign=shared_isign,
-                    span=(a, n_exp),
-                )
-                self._step_while(1)
+            work += [(path, key_path, weights, shared_isign, k, a, b) for a, b in remaining]
+        pending = self._factor_ahead(collector, owner, work, 0)
+        for index, (path, key_path, weights, shared_isign, k, a, b) in enumerate(work):
+            grams, factors = None, {}
+            if self._ahead:
+                u, ub, dead = pending.result()
+                key = self.scheme.rotation(key_path, k)[0]
+                factors[key] = (mx.array(u), mx.array(ub), dead)
+                del u, ub
+                pending = self._factor_ahead(collector, owner, work, index + 1)
+            else:
+                grams = collector.switch_gram(owner, a, b)
+            self._start(
+                path,
+                weights(a, b),
+                grams,
+                key_path,
+                factors,
+                experts=True,
+                shared_isign=shared_isign,
+                span=(a, n_exp),
+            )
+            self._step_while(1)
+
+    def _factor_ahead(self, collector, owner, work, index):
+        """Factor ``work[index]`` on a CPU thread while the GPU searches the current range."""
+        if not self._ahead or index == len(work):
+            return None
+        _, key_path, _, _, k, a, b = work[index]
+        key = self.scheme.rotation(key_path, k)[0]
+        grams = collector.switch_gram(owner, a, b).reshape(-1, k, k)
+        g = quantize.rotated_grams(grams, quantize.negative_signs(key, k))
+        return _FACTOR_AHEAD.submit(quantize.factor_rotated, g)
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
