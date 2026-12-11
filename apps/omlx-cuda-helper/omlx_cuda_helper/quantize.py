@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 
 def _source_identity(source: Path) -> str:
     digest = hashlib.sha256()
-    for path in sorted(source.glob("*.json")) + sorted(source.glob("*.safetensors")):
+    for path in sorted(
+        p for p in source.iterdir() if p.is_file() and not p.name.startswith(".")
+    ):
+        logger.info("Verifying source file %s", path.name)
         digest.update(path.name.encode())
         digest.update(str(path.stat().st_size).encode())
         with path.open("rb") as stream:
