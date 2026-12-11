@@ -22,6 +22,11 @@ from concurrent.futures import ThreadPoolExecutor
 import mlx.core as mx
 import numpy as np
 
+try:
+    from scipy.linalg import lapack
+except ImportError:
+    lapack = None
+
 from ..custom_kernels.trellis import codes, encode
 from . import format as fmt
 
@@ -65,6 +70,10 @@ def stored_basis(w: mx.array, ineg: np.ndarray, oneg: np.ndarray) -> mx.array:
     return mx.swapaxes(mx.hadamard_transform(yt).reshape(shape), -1, -2)
 
 
+# CUDA hosts factor on CPU OpenBLAS, where the triangular inverse halves the work.
+_TRIANGULAR_INVERSE = lapack is not None and mx.cuda.is_available()
+
+
 def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     h = h.astype(np.float64)
     d = np.diagonal(h).copy()
@@ -78,7 +87,13 @@ def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h[np.diag_indices_from(h)] += _DAMP * d[~dead].mean()
         h[dead, dead] = 1.0
     upper = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
-    return np.linalg.inv(upper).astype(np.float32), dead
+    if _TRIANGULAR_INVERSE:
+        inverse, info = lapack.dtrtri(upper, lower=0)
+        if info:
+            raise np.linalg.LinAlgError(f"dtrtri failed with info={info}")
+    else:
+        inverse = np.linalg.inv(upper)
+    return inverse.astype(np.float32), dead
 
 
 def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.ndarray]:

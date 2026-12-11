@@ -1884,6 +1884,24 @@ def test_oqh_build_writes_trellis_tensors_that_load(
     assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
 
 
+@pytest.mark.skipif(quantize.lapack is None, reason="scipy not installed")
+def test_triangular_inverse_matches_the_general_inverse(monkeypatch):
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((3, 4096, 256)).astype(np.float32)
+    grams = mx.array(np.einsum("eni,enj->eij", x, x) / 4096)
+    grams[1, 7, :] = 0
+    grams[1, :, 7] = 0
+    grams[2] = 0
+    ineg = quantize.negative_signs("t", 256)
+    monkeypatch.setattr(quantize, "_TRIANGULAR_INVERSE", False)
+    u, ub, dead = quantize.factor(grams, ineg)
+    monkeypatch.setattr(quantize, "_TRIANGULAR_INVERSE", True)
+    tu, tub, tdead = quantize.factor(grams, ineg)
+    np.testing.assert_array_equal(dead, tdead)
+    np.testing.assert_allclose(np.array(tu), np.array(u), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.array(tub), np.array(ub), rtol=1e-5, atol=1e-6)
+
+
 def test_oqh_factor_ahead_writes_the_same_bytes(tmp_path, monkeypatch):
     config = {
         "model_type": "qwen3_5_moe",
