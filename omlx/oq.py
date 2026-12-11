@@ -7093,7 +7093,7 @@ _OQE_REFINE_CHUNK_ELEMS = 1 << 26
 
 # One thread per (row, group); r is the group's slice of (W_hat - W) @ H.
 _CODE_REFINE_SOURCE = """
-    uint t = thread_position_in_grid.x;
+    unsigned int t = thread_position_in_grid.x;
     if (t >= T) return;
     const device float* h = hbb + (t / ROWS) * GS * GS;
     const float s = scales[t];

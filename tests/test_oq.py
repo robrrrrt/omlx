@@ -3276,7 +3276,8 @@ class TestQuantizeChunked:
         assert abs(mx.sum(out_err).item() / mx.sum(ref_err).item() - 1) < 1e-4
 
     @pytest.mark.skipif(
-        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+        not HAS_MLX or not (mx.metal.is_available() or mx.cuda.is_available()),
+        reason="GPU not available",
     )
     @pytest.mark.parametrize("shape", [(48, 256), (3, 16, 128)])
     def test_code_refinement_lowers_hessian_error(self, shape):
