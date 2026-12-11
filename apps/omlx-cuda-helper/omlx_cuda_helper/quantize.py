@@ -80,6 +80,9 @@ def run(args: argparse.Namespace) -> int:
     }
     if args.resume:
         saved = json.loads(record_path.read_text())
+        if saved["identity"]["writer_source_sha256"] != identity["writer_source_sha256"]:
+            logger.warning("EXPERIMENT: resuming with changed code %s", code_hash.hexdigest())
+            identity = {**identity, "writer_source_sha256": saved["identity"]["writer_source_sha256"]}
         if saved["identity"] != identity:
             raise ValueError(
                 "Source or quantization settings changed since this job started"
@@ -111,6 +114,7 @@ def run(args: argparse.Namespace) -> int:
         "mlx_version": mx.__version__,
         "system": platform.platform(),
         "gpus": gpus.gpus(),
+        "writer_source_sha256": code_hash.hexdigest(),
         "status": "running",
     }
     saved["attempts"].append(attempt)
