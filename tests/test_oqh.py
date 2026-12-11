@@ -2100,6 +2100,7 @@ def test_writer_resumes_completed_expert_ranges(tmp_path, monkeypatch):
             targets.scheme_for({"model_type": "flint"}),
             0,
             lambda done, total: None,
+            resume=(directory / ".oqh-ranges").exists(),
         )
         result._experts(Collector(), "experts", list(modules.items()))
         result.finish()

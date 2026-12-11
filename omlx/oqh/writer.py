@@ -88,6 +88,7 @@ class OqhWriter:
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
+        self._resume = resume
         self._range_root = (
             self.output / ".oqh-ranges" if self.output is not None else None
         )
@@ -282,7 +283,7 @@ class OqhWriter:
         for path, key_path, weights, shared_isign, n, k in jobs:
             restored = []
             saved_ranges = ()
-            if self._range_root is not None:
+            if self._resume and self._range_root is not None:
                 directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
                 saved_ranges = sorted(directory.glob("[0-9]*.safetensors"))
             for saved in saved_ranges:
