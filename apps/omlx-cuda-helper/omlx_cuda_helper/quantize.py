@@ -7,7 +7,9 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import platform
+import resource
 import signal
 import subprocess
 import time
@@ -40,8 +42,16 @@ def _source_identity(source: Path) -> str:
 
 def _write_record(path: Path, record: dict) -> None:
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(record, indent=2) + "\n")
+    with temporary.open("w") as stream:
+        stream.write(json.dumps(record, indent=2) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(path)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -58,31 +68,45 @@ def run(args: argparse.Namespace) -> int:
     if output == source or source in output.parents or output in source.parents:
         raise ValueError("Source and output directories must not contain each other")
     record_path = output.parent / f".{output.name}.job.json"
+    repository = Path(oq.__file__).resolve().parent.parent
+    code_hash = hashlib.sha256()
+    for root in (repository / "omlx", Path(__file__).parent):
+        for path in sorted(root.rglob("*.py")):
+            code_hash.update(str(path.relative_to(root)).encode())
+            code_hash.update(path.read_bytes())
     identity = {
         "source": _source_identity(source),
         "level": args.level,
         "samples": args.samples,
         "sequence_length": args.sequence_length,
         "format_version": fmt.TRELLIS_VERSION,
+        "writer_source_sha256": code_hash.hexdigest(),
     }
     if args.resume:
         saved = json.loads(record_path.read_text())
         if saved["identity"] != identity:
-            raise ValueError("Source or quantization settings changed since this job started")
-        if not fmt.is_unfinished_build(output):
+            raise ValueError(
+                "Source or quantization settings changed since this job started"
+            )
+        if output.is_dir() and not any(output.iterdir()):
+            output.rmdir()
+        if output.exists() and not fmt.is_unfinished_build(output):
             raise ValueError("Output is not an unfinished oQh build")
     elif output.exists() or record_path.exists():
-        raise ValueError("Output or job record exists; use --resume for an interrupted build")
+        raise ValueError(
+            "Output or job record exists; use --resume for an interrupted build"
+        )
     else:
         saved = {"identity": identity, "attempts": []}
     tensors.check_backend()
     mx.set_cache_limit(1 << 30)
     args.imatrix_cache.parent.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
-    repository = Path(oq.__file__).resolve().parent.parent
     revision = subprocess.run(
         ["git", "-C", str(repository), "rev-parse", "HEAD"],
-        text=True, capture_output=True, check=False,
+        text=True,
+        capture_output=True,
+        check=False,
     )
     attempt = {
         "started_unix": time.time(),
@@ -106,16 +130,29 @@ def run(args: argparse.Namespace) -> int:
     started = time.monotonic()
 
     def progress(phase, percent, detail=""):
-        logger.info("%s", json.dumps({
-            "phase": phase, "percent": percent, "detail": detail,
-            "elapsed_seconds": round(time.monotonic() - started, 1),
-            "gpu_active_bytes": mx.get_active_memory(),
-            "gpu_peak_bytes": mx.get_peak_memory(),
-        }))
+        logger.info(
+            "%s",
+            json.dumps(
+                {
+                    "phase": phase,
+                    "percent": percent,
+                    "detail": detail,
+                    "elapsed_seconds": round(time.monotonic() - started, 1),
+                    "gpu_active_bytes": mx.get_active_memory(),
+                    "gpu_peak_bytes": mx.get_peak_memory(),
+                    "host_peak_bytes": resource.getrusage(
+                        resource.RUSAGE_SELF
+                    ).ru_maxrss
+                    * 1024,
+                }
+            ),
+        )
 
     try:
         oq.quantize_oq_streaming(
-            str(source), str(output), args.level,
+            str(source),
+            str(output),
+            args.level,
             progress_callback=progress,
             text_only=True,
             dtype="bfloat16",

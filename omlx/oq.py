@@ -7138,9 +7138,14 @@ def _code_refine_kernel():
         source = _CODE_REFINE_SOURCE
         if cuda:
             source = (
-                source.replace("thread_position_in_grid.x", "blockIdx.x * blockDim.x + threadIdx.x")
+                source.replace(
+                    "thread_position_in_grid.x", "blockIdx.x * blockDim.x + threadIdx.x"
+                )
                 .replace("const device float*", "const float*")
-                .replace("clamp(rint(target), 0.0f, qmax)", "fminf(fmaxf(rintf(target), 0.0f), qmax)")
+                .replace(
+                    "clamp(rint(target), 0.0f, qmax)",
+                    "fminf(fmaxf(rintf(target), 0.0f), qmax)",
+                )
             )
         factory = mx.fast.cuda_kernel if cuda else mx.fast.metal_kernel
         _CODE_REFINE_KERNEL = factory(
