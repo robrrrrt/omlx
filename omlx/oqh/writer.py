@@ -88,7 +88,9 @@ class OqhWriter:
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
-        self._range_root = self.output / ".oqh-ranges"
+        self._range_root = (
+            self.output / ".oqh-ranges" if self.output is not None else None
+        )
         if resume:
             self._reuse_finished()
 
@@ -151,7 +153,7 @@ class OqhWriter:
         self.total_tiles -= sum(math.prod(self.shapes[k]) // 256 for k in self.done)
 
     def _emit(self, path, code, experts, shared_isign, total, first, tensors):
-        if experts:
+        if experts and self._range_root is not None:
             directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
             directory.mkdir(parents=True, exist_ok=True)
             destination = directory / f"{first:06d}.safetensors"
@@ -278,9 +280,12 @@ class OqhWriter:
                 )
             )
         for path, key_path, weights, shared_isign, n, k in jobs:
-            directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
             restored = []
-            for saved in sorted(directory.glob("[0-9]*.safetensors")):
+            saved_ranges = ()
+            if self._range_root is not None:
+                directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
+                saved_ranges = sorted(directory.glob("[0-9]*.safetensors"))
+            for saved in saved_ranges:
                 header = _complete_header(saved)
                 if header is None:
                     raise ValueError(f"Incomplete oQh range checkpoint: {saved}")
@@ -413,5 +418,5 @@ class OqhWriter:
         self._step_while(1)
         self.refine.finish()
         self._flush_oqh()
-        if self._range_root.exists():
+        if self._range_root is not None and self._range_root.exists():
             shutil.rmtree(self._range_root)
