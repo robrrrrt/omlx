@@ -2071,6 +2071,68 @@ class _Interrupted(Exception):
     pass
 
 
+def test_writer_resumes_completed_expert_ranges(tmp_path, monkeypatch):
+    mx.random.seed(83)
+    base = "language_model.model.layers.0.mlp.switch_mlp"
+    modules = {
+        f"{base}.{proj}": nn.Linear(128, 128, bias=False)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    for module in modules.values():
+        module.weight = mx.random.normal((6, 128, 128)).astype(mx.bfloat16)
+    shapes = {name: module.weight.shape for name, module in modules.items()}
+    plan = {"tensors": {name: {"code": "t3"} for name in modules}}
+
+    class Collector:
+        def expert_ranges(self, owner, count, k, n):
+            return [(0, 2), (2, 4), (4, 6)]
+
+        def switch_gram(self, owner, first, stop):
+            return mx.broadcast_to(mx.eye(128), (stop - first, 128, 128))
+
+    def build(directory):
+        directory.mkdir(exist_ok=True)
+        refine = SimpleNamespace(output=directory, weight_map={}, finish=lambda: None)
+        result = writer.OqhWriter(
+            refine,
+            plan,
+            shapes,
+            targets.scheme_for({"model_type": "flint"}),
+            0,
+            lambda done, total: None,
+        )
+        result._experts(Collector(), "experts", list(modules.items()))
+        result.finish()
+        return mx.load(str(next(directory.glob("model-*.safetensors"))))
+
+    expected = build(tmp_path / "full")
+    original = writer.OqhWriter._emit
+
+    def interrupt_after_range(self, *args):
+        original(self, *args)
+        raise _Interrupted
+
+    monkeypatch.setattr(writer.OqhWriter, "_emit", interrupt_after_range)
+    with pytest.raises(_Interrupted):
+        build(tmp_path / "resumed")
+    monkeypatch.setattr(writer.OqhWriter, "_emit", original)
+    start = writer.OqhWriter._start
+    searched = []
+
+    def record_start(self, path, *args, **kwargs):
+        searched.append((path, kwargs["span"][0]))
+        return start(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(writer.OqhWriter, "_start", record_start)
+    actual = build(tmp_path / "resumed")
+    assert (f"{base}.gate_up_proj", 0) not in searched
+    assert len(searched) == 5
+    assert actual.keys() == expected.keys()
+    for name in expected:
+        assert mx.array_equal(actual[name], expected[name]).item(), name
+    assert not (tmp_path / "resumed" / ".oqh-ranges").exists()
+
+
 def _shard_tensors(out):
     index = json.loads((out / "model.safetensors.index.json").read_text())
     loaded = {f: mx.load(str(out / f)) for f in set(index["weight_map"].values())}

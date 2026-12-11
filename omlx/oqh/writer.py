@@ -11,8 +11,11 @@ get the usual oQe code refinement.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
+import os
+import shutil
 
 import mlx.core as mx
 import numpy as np
@@ -85,6 +88,7 @@ class OqhWriter:
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
+        self._range_root = self.output / ".oqh-ranges"
         if resume:
             self._reuse_finished()
 
@@ -147,6 +151,27 @@ class OqhWriter:
         self.total_tiles -= sum(math.prod(self.shapes[k]) // 256 for k in self.done)
 
     def _emit(self, path, code, experts, shared_isign, total, first, tensors):
+        if experts:
+            directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
+            directory.mkdir(parents=True, exist_ok=True)
+            destination = directory / f"{first:06d}.safetensors"
+            temporary = directory / f".{first:06d}.pending.safetensors"
+            mx.save_safetensors(
+                str(temporary),
+                {name: mx.array(value) for name, value in tensors.items()},
+                metadata={"path": path, "code": code, "total": str(total)},
+            )
+            with temporary.open("rb") as stream:
+                os.fsync(stream.fileno())
+            temporary.replace(destination)
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        self._merge(path, code, experts, shared_isign, total, first, tensors)
+
+    def _merge(self, path, code, experts, shared_isign, total, first, tensors):
         parts = self._parts.setdefault(path, {})
         parts[first] = tensors
         if sum(len(t["tq_words"]) for t in parts.values()) < total:
@@ -253,7 +278,63 @@ class OqhWriter:
                 )
             )
         for path, key_path, weights, shared_isign, n, k in jobs:
-            for a, b in collector.expert_ranges(owner, n_exp, k, n):
+            directory = self._range_root / hashlib.sha256(path.encode()).hexdigest()
+            restored = []
+            for saved in sorted(directory.glob("[0-9]*.safetensors")):
+                header = _complete_header(saved)
+                if header is None:
+                    raise ValueError(f"Incomplete oQh range checkpoint: {saved}")
+                metadata = header["__metadata__"]
+                code = self.specs[key_path]["code"]
+                if metadata != {"path": path, "code": code, "total": str(n_exp)}:
+                    raise ValueError(
+                        f"oQh range checkpoint differs from the plan: {saved}"
+                    )
+                first = int(saved.stem)
+                count = header["tq_words"]["shape"][0]
+                rot_in = quantize.rot_in_for(k)
+                expected = {
+                    "tq_words": (
+                        [count, n, int(k * targets._TRELLIS_RATE[code] / 32)],
+                        "U32",
+                    ),
+                    "tq_rscale": ([count, n], "F32"),
+                    "tq_isign": ([k // rot_in, rot_in // 32], "U32"),
+                    "tq_osign": (
+                        [count, n // quantize.ROT_OUT, quantize.ROT_OUT // 32],
+                        "U32",
+                    ),
+                }
+                if count < 1 or any(
+                    header[name]["shape"] != shape or header[name]["dtype"] != dtype
+                    for name, (shape, dtype) in expected.items()
+                ):
+                    raise ValueError(
+                        f"oQh range checkpoint has incompatible tensors: {saved}"
+                    )
+                stop = first + count
+                if first < 0 or stop > n_exp or (restored and first < restored[-1][1]):
+                    raise ValueError(
+                        f"Overlapping or out-of-range oQh checkpoint: {saved}"
+                    )
+                restored.append((first, stop))
+                tensors = {
+                    name: np.array(value) for name, value in mx.load(str(saved)).items()
+                }
+                self._merge(path, code, True, shared_isign, n_exp, first, tensors)
+                self.total_tiles -= (stop - first) * n * k // 256
+            remaining = []
+            for begin, end in collector.expert_ranges(owner, n_exp, k, n):
+                cursor = begin
+                for first, stop in restored:
+                    if stop <= cursor or first >= end:
+                        continue
+                    if cursor < first:
+                        remaining.append((cursor, first))
+                    cursor = min(end, stop)
+                if cursor < end:
+                    remaining.append((cursor, end))
+            for a, b in remaining:
                 self._start(
                     path,
                     weights(a, b),
@@ -332,3 +413,5 @@ class OqhWriter:
         self._step_while(1)
         self.refine.finish()
         self._flush_oqh()
+        if self._range_root.exists():
+            shutil.rmtree(self._range_root)
