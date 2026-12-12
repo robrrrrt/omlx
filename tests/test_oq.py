@@ -3321,6 +3321,27 @@ class TestQuantizeChunked:
         got = np.linalg.eigvalsh(np.array(collector.grams["proj"]).astype(np.float64))
         assert got[0] == pytest.approx(exact, rel=1e-3)
 
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_overflow_safe_grams_repair_only_nonfinite_experts(self, monkeypatch):
+        from omlx.oq import _overflow_safe_grams
+
+        picked = mx.array(np.arange(5 * 4, dtype=np.float32).reshape(5, 4) + 1e5)
+        starts, ends = np.array([0, 2, 2]), np.array([2, 2, 5])
+        exact = np.stack(
+            [np.array(picked[a:b]).T @ np.array(picked[a:b]) for a, b in zip(starts, ends)]
+        )
+        given = np.array(exact)
+        given[0, 1, 1] = 7.0  # a finite Gram must come back untouched, even if "wrong"
+        given[2, 0, 0] = np.inf
+        monkeypatch.setattr(mx.cuda, "is_available", lambda: False)
+        same = _overflow_safe_grams(mx.array(given), picked, starts, ends)
+        assert not np.isfinite(np.array(same)).all()
+        monkeypatch.setattr(mx.cuda, "is_available", lambda: True)
+        fixed = np.array(_overflow_safe_grams(mx.array(given), picked, starts, ends))
+        assert fixed[0, 1, 1] == 7.0
+        np.testing.assert_array_equal(fixed[1], given[1])
+        np.testing.assert_allclose(fixed[2], exact[2], rtol=1e-6)
+
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )

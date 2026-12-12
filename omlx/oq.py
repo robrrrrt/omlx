@@ -12080,6 +12080,23 @@ _OQE_REFINE_WEIGHT_COPIES = 10
 _OQE_REFINE_UNSUPPORTED_TYPES = frozenset({"deepseek_v41", "muse_spark"})
 
 
+def _overflow_safe_grams(gram, picked, starts, ends):
+    """Per-expert Grams with CUDA ``segmented_mm`` overflow repaired.
+
+    mlx: on CUDA ``segmented_mm`` returns inf once an input exceeds the float16
+    range (about 65504), where Metal and ``matmul`` stay exact. Late MoE layers
+    can see activations that large, so an expert whose Gram is not finite is
+    recomputed with ``matmul``. Finite Grams are returned unchanged.
+    """
+    if not mx.cuda.is_available():
+        return gram
+    finite = np.array(mx.all(mx.isfinite(gram), axis=(1, 2)))
+    for e in np.flatnonzero(~finite):
+        part = picked[int(starts[e]) : int(ends[e])]
+        gram[int(e)] = part.T @ part
+    return gram
+
+
 class _OQGramCollector(OQImatrixCollector):
     """Collect input Gram matrices X^T X for oQe code refinement.
 
@@ -12199,7 +12216,9 @@ class _OQGramCollector(OQImatrixCollector):
         ends = np.cumsum(counts)
         segments = mx.array(np.stack([ends - counts, ends], axis=1).astype(np.uint32))
         picked = rows[mx.array(row_ids[order].astype(np.int32))].astype(mx.float32)
-        gram = mx.segmented_mm(picked.T, picked, segments)
+        gram = _overflow_safe_grams(
+            mx.segmented_mm(picked.T, picked, segments), picked, ends - counts, ends
+        )
         if name in self.folded:
             gram = gram + self.folded[name][first:stop]
         mx.eval(gram)
