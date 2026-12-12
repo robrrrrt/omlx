@@ -81,6 +81,11 @@ def run(args: argparse.Namespace) -> int:
         "format_version": fmt.TRELLIS_VERSION,
         "writer_source_sha256": code_hash.hexdigest(),
     }
+    hadamard = getattr(args, "precision", "oqh") == "oqh"
+    if not hadamard:
+        # oQe output is affine; there is no trellis format to pin.
+        del identity["format_version"]
+        identity["precision"] = "oqe"
     if args.resume:
         saved = json.loads(record_path.read_text())
         if saved["identity"] != identity:
@@ -89,6 +94,11 @@ def run(args: argparse.Namespace) -> int:
             )
         if output.is_dir() and not any(output.iterdir()):
             output.rmdir()
+        if output.exists() and not hadamard:
+            raise ValueError(
+                "An interrupted oQe build cannot be resumed; delete its output "
+                "and rerun with --resume to reuse the calibration cache"
+            )
         if output.exists() and not fmt.is_unfinished_build(output):
             raise ValueError("Output is not an unfinished oQh build")
     elif output.exists() or record_path.exists():
@@ -159,14 +169,20 @@ def run(args: argparse.Namespace) -> int:
             preserve_mtp=False,
             auto_proxy_sensitivity=False,
             enhanced=True,
-            hadamard=True,
+            hadamard=hadamard,
             stream_calibration=True,
             imatrix_cache_path=str(args.imatrix_cache),
             imatrix_num_samples=args.samples,
             imatrix_seq_length=args.sequence_length,
         )
-        if fmt.checkpoint_version(output) != fmt.TRELLIS_VERSION:
+        version = fmt.checkpoint_version(output)
+        if hadamard and version != fmt.TRELLIS_VERSION:
             raise RuntimeError("Conversion did not produce an oQh v2 checkpoint")
+        if not hadamard and (
+            version is not None
+            or "quantization" not in json.loads((output / "config.json").read_text())
+        ):
+            raise RuntimeError("Conversion did not produce an affine oQe checkpoint")
         attempt["status"] = "complete"
     except KeyboardInterrupt:
         attempt["status"] = "interrupted"

@@ -168,11 +168,19 @@ def main(argv: list[str] | None = None) -> int:
     remove.add_argument("node_id")
     remove.set_defaults(run=unpair)
 
-    quant = commands.add_parser("quantize", help="build an oQh v2 checkpoint on CUDA")
+    quant = commands.add_parser(
+        "quantize", help="build an oQh v2 or oQe checkpoint on CUDA"
+    )
     quant.add_argument("source", type=Path)
     quant.add_argument("output", type=Path)
     quant.add_argument(
         "--level", type=float, choices=(2, 2.5, 2.7, 3, 3.5, 4, 5, 6), required=True
+    )
+    quant.add_argument(
+        "--precision",
+        choices=("oqh", "oqe"),
+        default="oqh",
+        help="oqh: rotated trellis-coded v2 (default); oqe: affine",
     )
     quant.add_argument("--imatrix-cache", type=Path, required=True)
     quant.add_argument("--samples", type=int, default=128)
