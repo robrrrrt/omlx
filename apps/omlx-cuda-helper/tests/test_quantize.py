@@ -183,3 +183,24 @@ def test_trust_remote_code_is_forwarded_and_off_by_default(
     assert quantize.run(args) == 0
     assert seen["trust_remote_code"] is trust
     assert stub == ([1] if trust else [])
+
+
+@pytest.mark.parametrize("flags", [{}, {"text_only": True}, {"preserve_mtp": True}])
+def test_text_only_and_mtp_follow_omlx_defaults(tmp_path, monkeypatch, flags):
+    _cuda(monkeypatch)
+    args = _oqe_args(tmp_path, **flags)
+    seen = {}
+
+    def convert(source, output, level, **kwargs):
+        seen.update(kwargs)
+        os.makedirs(output)
+        with open(os.path.join(output, "config.json"), "w") as f:
+            json.dump({"quantization": {"bits": 6, "group_size": 64}}, f)
+
+    monkeypatch.setattr(quantize.oq, "quantize_oq_streaming", convert)
+    assert quantize.run(args) == 0
+    assert seen["text_only"] is flags.get("text_only", False)
+    assert seen["preserve_mtp"] is flags.get("preserve_mtp", False)
+    saved = json.loads((tmp_path / ".output.job.json").read_text())
+    assert saved["identity"]["text_only"] is flags.get("text_only", False)
+    assert saved["identity"]["preserve_mtp"] is flags.get("preserve_mtp", False)

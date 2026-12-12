@@ -80,6 +80,8 @@ def run(args: argparse.Namespace) -> int:
         "sequence_length": args.sequence_length,
         "format_version": fmt.TRELLIS_VERSION,
         "writer_source_sha256": code_hash.hexdigest(),
+        "text_only": getattr(args, "text_only", False),
+        "preserve_mtp": getattr(args, "preserve_mtp", False),
     }
     hadamard = getattr(args, "precision", "oqh") == "oqh"
     if not hadamard:
@@ -175,9 +177,9 @@ def run(args: argparse.Namespace) -> int:
             str(output),
             args.level,
             progress_callback=progress,
-            text_only=True,
+            text_only=getattr(args, "text_only", False),
             dtype="bfloat16",
-            preserve_mtp=False,
+            preserve_mtp=getattr(args, "preserve_mtp", False),
             auto_proxy_sensitivity=False,
             enhanced=True,
             hadamard=hadamard,
