@@ -158,6 +158,10 @@ def run(args: argparse.Namespace) -> int:
             ),
         )
 
+    # Stream calibration where the sourcer knows the layout; elsewhere use
+    # oMLX's own default (resident when the source fits in host memory).
+    model_type = json.loads((source / "config.json").read_text()).get("model_type")
+    stream = True if oq._stream_calibration_supported(model_type) else None
     try:
         oq.quantize_oq_streaming(
             str(source),
@@ -170,7 +174,7 @@ def run(args: argparse.Namespace) -> int:
             auto_proxy_sensitivity=False,
             enhanced=True,
             hadamard=hadamard,
-            stream_calibration=True,
+            stream_calibration=stream,
             imatrix_cache_path=str(args.imatrix_cache),
             imatrix_num_samples=args.samples,
             imatrix_seq_length=args.sequence_length,
