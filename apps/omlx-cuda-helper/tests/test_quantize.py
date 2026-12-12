@@ -159,3 +159,24 @@ def test_streams_calibration_only_for_supported_layouts(
     with pytest.raises(RuntimeError, match="stop"):
         quantize.run(args)
     assert seen["stream_calibration"] is expected
+
+
+@pytest.mark.parametrize("trust", [False, True])
+def test_trust_remote_code_is_forwarded_and_off_by_default(
+    tmp_path, monkeypatch, trust
+):
+    _cuda(monkeypatch)
+    args = _oqe_args(tmp_path)
+    if trust:
+        args.trust_remote_code = True
+    seen = {}
+
+    def convert(source, output, level, **kwargs):
+        seen.update(kwargs)
+        os.makedirs(output)
+        with open(os.path.join(output, "config.json"), "w") as f:
+            json.dump({"quantization": {"bits": 6, "group_size": 64}}, f)
+
+    monkeypatch.setattr(quantize.oq, "quantize_oq_streaming", convert)
+    assert quantize.run(args) == 0
+    assert seen["trust_remote_code"] is trust

@@ -186,6 +186,12 @@ def main(argv: list[str] | None = None) -> int:
     quant.add_argument("--samples", type=int, default=128)
     quant.add_argument("--sequence-length", type=int, default=512)
     quant.add_argument("--resume", action="store_true")
+    quant.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="run the source's own tokenizer/model code, as oMLX's per-model "
+        "trust_remote_code setting does (off by default)",
+    )
     quant.set_defaults(run="quantize")
 
     args = parser.parse_args(argv)

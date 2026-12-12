@@ -178,6 +178,7 @@ def run(args: argparse.Namespace) -> int:
             imatrix_cache_path=str(args.imatrix_cache),
             imatrix_num_samples=args.samples,
             imatrix_seq_length=args.sequence_length,
+            trust_remote_code=getattr(args, "trust_remote_code", False),
         )
         version = fmt.checkpoint_version(output)
         if hadamard and version != fmt.TRELLIS_VERSION:
