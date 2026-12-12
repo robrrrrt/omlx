@@ -187,6 +187,16 @@ def main(argv: list[str] | None = None) -> int:
     quant.add_argument("--sequence-length", type=int, default=512)
     quant.add_argument("--resume", action="store_true")
     quant.add_argument(
+        "--text-only",
+        action="store_true",
+        help="leave out vision/audio towers (oMLX keeps them by default)",
+    )
+    quant.add_argument(
+        "--preserve-mtp",
+        action="store_true",
+        help="keep the MTP head for Lightning MTP (off by default, as in oMLX)",
+    )
+    quant.add_argument(
         "--trust-remote-code",
         action="store_true",
         help="run the source's own tokenizer/model code, as oMLX's per-model "
