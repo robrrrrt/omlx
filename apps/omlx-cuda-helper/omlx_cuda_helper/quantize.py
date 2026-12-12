@@ -161,6 +161,13 @@ def run(args: argparse.Namespace) -> int:
     # Stream calibration where the sourcer knows the layout; elsewhere use
     # oMLX's own default (resident when the source fits in host memory).
     model_type = json.loads((source / "config.json").read_text()).get("model_type")
+    trust_remote_code = getattr(args, "trust_remote_code", False)
+    if trust_remote_code:
+        # Remote tokenizer code may import xgrammar (Qwen4 does), which imports
+        # torch; oMLX's stub stands in for torch exactly as on a Mac.
+        from omlx._torch_stub import install as install_torch_stub
+
+        install_torch_stub()
     stream = True if oq._stream_calibration_supported(model_type) else None
     try:
         oq.quantize_oq_streaming(
@@ -178,7 +185,7 @@ def run(args: argparse.Namespace) -> int:
             imatrix_cache_path=str(args.imatrix_cache),
             imatrix_num_samples=args.samples,
             imatrix_seq_length=args.sequence_length,
-            trust_remote_code=getattr(args, "trust_remote_code", False),
+            trust_remote_code=trust_remote_code,
         )
         version = fmt.checkpoint_version(output)
         if hadamard and version != fmt.TRELLIS_VERSION:
