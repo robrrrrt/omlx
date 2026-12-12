@@ -11,6 +11,7 @@ from ...custom_kernels.nax import is_nax_available
 from ...utils import nax_attention
 from ..qwen35_verify_qmm import is_row_exact_armed
 from . import verify_attention
+from ._device import on_metal
 from .fused import _THREADGROUP_BYTES
 
 logger = logging.getLogger(__name__)
@@ -130,7 +131,7 @@ def attn_res_mix(blocks: list, partial_n: mx.array, query: mx.array, scale: floa
     ``blocks`` holds [B, L, H] FP32 sources, ``partial_n`` is the current
     partial sum (also unit-RMS) and ``query`` is [Q, H]. Returns [B, L, Q, H].
     """
-    if mx.default_device() != mx.gpu:
+    if not on_metal():
         src = mx.stack([*blocks, partial_n], axis=-2)
         logits = (src @ query.T) * scale
         w = mx.softmax(logits, axis=-2, precise=True)
@@ -421,7 +422,7 @@ def attn_res_fused(
         tgr, threads = 1024, _ATTN_RES_TG
     tg_bytes = 4 * (hidden + (len(blocks) + 1) * nq * _ATTN_RES_TG // 32 + 33)
     if (
-        mx.default_device() != mx.gpu
+        not on_metal()
         or tg_bytes > _THREADGROUP_BYTES
         or any(x.dtype != mx.float32 for x in blocks)
         or query.dtype != mx.float32
@@ -752,7 +753,7 @@ def _loop_kernel(kind: str, f32: bool = False):
 
 def loop_bf16_supported(hidden: int, rank: int) -> bool:
     return (
-        mx.default_device() == mx.gpu
+        on_metal()
         and 0 < hidden <= 4096
         and hidden % 128 == 0
         and rank > 0
@@ -796,7 +797,7 @@ def loop_message_gates_bf16(low: mx.array, gf_t: mx.array) -> mx.array:
 def loop_messages_supported(mixed: mx.array, messages: mx.array) -> bool:
     hidden = mixed.shape[-1]
     return (
-        mx.default_device() == mx.gpu
+        on_metal()
         and _rms_threads(hidden) <= 1024
         and mixed.dtype == mx.float32
         and messages.dtype == mx.float32
@@ -1402,7 +1403,7 @@ def _use_flash_decode(q, k) -> bool:
     """BF16/FP16 queries on the GPU whose head layout fits the decode kernel."""
     return (
         q.dtype in (mx.bfloat16, mx.float16)
-        and mx.default_device() == mx.gpu
+        and on_metal()
         and q.shape[-1] % 8 == 0
         # Bytes of the staged K and V tiles, within Metal's 32 KB of
         # threadgroup memory (head dimensions up to 400).
@@ -2039,7 +2040,7 @@ def gqa_flash_decode_attention_q8(
 
 
 def _use_flash(length: int, window: int) -> bool:
-    if length < _FLASH_MIN_QUERIES or mx.default_device() != mx.gpu:
+    if length < _FLASH_MIN_QUERIES or not on_metal():
         return False
     return bool(window) or not is_nax_available()
 
@@ -2325,7 +2326,7 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
     head_dim = dq // heads
     d_rel = r.shape[-1] // heads
     if (
-        mx.default_device() != mx.gpu
+        not on_metal()
         or head_dim != 128
         or dkv != kv_heads * head_dim
         or not 0 < d_rel <= 64
@@ -2420,7 +2421,7 @@ def output_gate(out: mx.array, gate: mx.array) -> mx.array:
     ``sigmoid(gate)`` in FP32 and cast to ``gate``'s dtype, as one kernel.
     ``gate`` [B, L, H * D] may be a column slice; it is read in place."""
     global _output_gate_kernel
-    if mx.default_device() != mx.gpu:
+    if not on_metal():
         return output_gate_reference(out, gate)
     if _output_gate_kernel is None:
         _output_gate_kernel = mx.fast.metal_kernel(
@@ -2494,7 +2495,7 @@ def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float)
     """
     global _router_kernel
     rows, experts = logits.shape
-    if mx.default_device() != mx.gpu or experts % 32:
+    if not on_metal() or experts % 32:
         scores = mx.sigmoid(logits)
         inds = mx.argpartition(-(scores + bias), kth=top_k - 1, axis=-1)[..., :top_k]
         w = mx.take_along_axis(scores, inds, axis=-1)
@@ -2674,7 +2675,7 @@ def short_conv(
     global _short_conv_kernel
     dtype = dtype or x.dtype
     out_dtype = out_dtype or dtype
-    if mx.default_device() != mx.gpu:
+    if not on_metal():
         return short_conv_reference(x, w, state, scale, residual, out_dtype, dtype)
     if _short_conv_kernel is None:
         _short_conv_kernel = mx.fast.metal_kernel(
@@ -2767,7 +2768,7 @@ def moe_short_conv(
     global _short_conv_moe_kernel, _short_conv_moe_rows_kernel
     b, length, experts = weights.shape
     channels = z.shape[-1]
-    if mx.default_device() != mx.gpu or experts > _MOE_SUM_MAX_EXPERTS:
+    if not on_metal() or experts > _MOE_SUM_MAX_EXPERTS:
         return None
     if weights.dtype != mx.float32:
         return None
@@ -2895,7 +2896,7 @@ def dynamic_conv(
     """
     global _dynamic_conv_kernel
     out_dtype = out_dtype or x.dtype
-    if mx.default_device() != mx.gpu:
+    if not on_metal():
         return dynamic_conv_reference(x, dyn, static_w, state, heads, scale, out_dtype)
     if _dynamic_conv_kernel is None:
         _dynamic_conv_kernel = mx.fast.metal_kernel(

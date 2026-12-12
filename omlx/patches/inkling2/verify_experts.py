@@ -29,6 +29,7 @@ from functools import cache
 import mlx.core as mx
 
 from ..moe_verify_gather import qmv_fast_layout
+from ._device import on_metal
 
 # Lightning MTP verifies up to 16 rows.
 MAX_ROWS = 16
@@ -234,7 +235,7 @@ def supported(proj, dtype) -> bool:
     kernel, as ``gather_qmm`` does with ``global_scale``) and whole 8-column
     output tiles.
     """
-    if mx.default_device() != mx.gpu or proj.mode not in ("nvfp4", "mxfp8"):
+    if not on_metal() or proj.mode not in ("nvfp4", "mxfp8"):
         return False
     return dtype in (mx.bfloat16, mx.float16) and proj.weight.shape[-2] % 8 == 0
 
