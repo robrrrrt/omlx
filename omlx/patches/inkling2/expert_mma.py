@@ -14,6 +14,7 @@ from functools import cache
 import mlx.core as mx
 
 from ...custom_kernels.nax import is_nax_available
+from ._device import on_metal
 
 MAX_PAIRS = 6144
 _BM, _BN, _BK = 16, 64, 64
@@ -230,7 +231,7 @@ def supported(proj, dtype) -> bool:
     stack this kernel runs for ``dtype`` activations."""
     if (
         dtype != mx.float16
-        or mx.default_device() != mx.gpu
+        or not on_metal()
         or is_nax_available()
         or proj.mode != "affine"
         or proj.bits != 3

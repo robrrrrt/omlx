@@ -7,6 +7,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from ._device import on_metal
+
 KEYS_PER_SPLIT = 256
 _NSG = 8
 _ROWS = 4
@@ -211,7 +213,7 @@ def long_attention_supported(q: mx.array, k: mx.array, v: mx.array) -> bool:
     """Shapes and dtypes ``long_decode_attention`` covers: one sequence,
     128-wide heads with contiguous rows, BF16 activations on the GPU."""
     return (
-        mx.default_device() == mx.gpu
+        on_metal()
         and q.shape[0] == 1
         and q.shape[-1] == HEAD_DIM
         and q.dtype == mx.bfloat16

@@ -14,6 +14,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from ._device import on_metal
+
 # Lightning MTP copy blocks verify up to 16 rows.
 MAX_ROWS = 16
 # Rows one simdgroup carries; more cost occupancy on M1-class GPUs.
@@ -383,7 +385,7 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
     b, hq, length, d = q.shape
     hkv, s = k.shape[1], k.shape[2]
     if (
-        mx.default_device() != mx.gpu
+        not on_metal()
         or b != 1
         or not 1 < length <= MAX_ROWS
         or hq % hkv
