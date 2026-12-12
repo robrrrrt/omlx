@@ -138,3 +138,24 @@ def test_default_precision_keeps_oqh_identity(tmp_path, monkeypatch):
     assert seen["hadamard"] is True
     assert "precision" not in saved["identity"]
     assert saved["identity"]["format_version"] == quantize.fmt.TRELLIS_VERSION
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected"), [("flint", True), ("inkling2_loop", None)]
+)
+def test_streams_calibration_only_for_supported_layouts(
+    tmp_path, monkeypatch, model_type, expected
+):
+    _cuda(monkeypatch)
+    args = _oqe_args(tmp_path)
+    (args.source / "config.json").write_text(json.dumps({"model_type": model_type}))
+    seen = {}
+
+    def convert(source, output, level, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(quantize.oq, "quantize_oq_streaming", convert)
+    with pytest.raises(RuntimeError, match="stop"):
+        quantize.run(args)
+    assert seen["stream_calibration"] is expected
