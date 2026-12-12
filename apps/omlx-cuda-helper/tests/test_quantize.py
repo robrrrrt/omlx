@@ -177,6 +177,9 @@ def test_trust_remote_code_is_forwarded_and_off_by_default(
         with open(os.path.join(output, "config.json"), "w") as f:
             json.dump({"quantization": {"bits": 6, "group_size": 64}}, f)
 
+    stub = []
+    monkeypatch.setattr("omlx._torch_stub.install", lambda: stub.append(1))
     monkeypatch.setattr(quantize.oq, "quantize_oq_streaming", convert)
     assert quantize.run(args) == 0
     assert seen["trust_remote_code"] is trust
+    assert stub == ([1] if trust else [])
