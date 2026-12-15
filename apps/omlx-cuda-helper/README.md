@@ -8,9 +8,30 @@ The Mac that runs oMLX keeps the whole model, the KV cache and the API. This hel
 
 It can also take part of the trellis search of an oQh conversion (**Search on CUDA helpers** on the oQ page), with the same results as the Mac's own search, but not while it runs a prefill session.
 
+The experimental `quantize` command runs a complete oQh v2 conversion on one CUDA GPU without a Mac coordinator. It uses oMLX's streamed calibration, precision planning, error compensation and checkpoint writer, with the helper's CUDA trellis search. The image sets `MLX_ENABLE_TF32=0`, as the helper does for its own processes, so the whole conversion, calibration included, runs fp32 matmuls at full precision. Small BF16 Flint fixtures have been converted at oQ2h and oQ6h on an H200 and loaded on Metal, including expert offload. Full-model quality and other model families need separate validation. CUDA and Metal calibration are not bit-identical.
+
 See `docs/experimental/prefill-accelerator.md` for the feature as a whole.
 
-## Run with Docker
+## Standalone quantization
+
+Build the quantization image from the **repository root**. It adds the oMLX quantizer and its model dependencies to the helper's patched MLX runtime:
+
+```bash
+docker build -f apps/omlx-cuda-helper/Dockerfile.quantize -t omlx-quantize .
+docker run --rm --gpus 'device=0' \
+  -v /path/to/work:/data -e HF_HOME=/data/cache/huggingface \
+  omlx-quantize /data/source /data/flint-oQ2h-v2 \
+  --level 2 --samples 128 --sequence-length 512 \
+  --imatrix-cache /data/cache/flint-imatrix.npz
+```
+
+Use original BF16 weights in `/path/to/work/source`. The output must be a new directory outside the source. The command writes a v2 trellis-coded checkpoint directly; it needs no intermediate quantized checkpoint. The Docker image exposes this command only; the regular helper image and `serve` command retain their existing behavior.
+
+Keep the whole work directory on persistent storage. After an interruption, rerun the same command with `--resume`. Completed output shards and routed-expert ranges are reused; the unfinished range is recomputed. Calibration can repeat when its cache was not completed. Source content, quantization settings and writer source must match the saved job identity. The adjacent `.flint-oQ2h-v2.job.json` records attempts, hardware, source identity and peak GPU memory; progress logs include phase details and host memory. `SIGTERM` records an interrupted attempt, while an abrupt stop may leave its status as running until resumed.
+
+This command creates checkpoints. It does not provide standalone generation or an evaluation API.
+
+## Run the prefill helper with Docker
 
 `jundot/omlx-cuda-helper` has images for linux/amd64 (Linux, and Docker Desktop on Windows) and linux/arm64 (DGX Spark); Docker picks the one for the machine. They need an NVIDIA driver of version 580 or later (CUDA 13) and GPU access for containers: the NVIDIA Container Toolkit on Linux (DGX OS has it), the WSL 2 backend on Windows.
 
