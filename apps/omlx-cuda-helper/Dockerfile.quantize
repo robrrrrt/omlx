@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# SPDX-License-Identifier: Apache-2.0
+ARG HELPER_IMAGE=jundot/omlx-cuda-helper@sha256:512b97ed88b56b5e58881e329330e1184e3ec863059622b61d181bdbb4637599
+FROM ${HELPER_IMAGE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+COPY pyproject.toml /tmp/omlx-pyproject.toml
+RUN python - <<'PY'
+import re
+import tomllib
+from pathlib import Path
+
+project = tomllib.loads(Path('/tmp/omlx-pyproject.toml').read_text())['project']
+declared = {re.match(r'[\w-]+', value)[0].lower(): value
+            for value in project['dependencies']}
+runtime = ('transformers numpy scipy huggingface-hub safetensors sentencepiece '
+           'tiktoken regex jinja2 pyyaml requests httpx psutil pydantic pillow '
+           'rich tqdm datasets miniaudio llguidance fastapi python-multipart '
+           'uvicorn websockets cryptography soundfile jsonschema').split()
+Path('/tmp/runtime.txt').write_text('\n'.join(declared.get(name, name) for name in runtime))
+Path('/tmp/models.txt').write_text('\n'.join(declared[name] for name in ('mlx-lm', 'mlx-vlm')))
+PY
+RUN pip install --no-cache-dir -r /tmp/runtime.txt \
+    && pip install --no-cache-dir --no-deps -r /tmp/models.txt \
+    && pip install --no-cache-dir --no-deps xgrammar==0.2.9 apache-tvm-ffi==0.1.11
+COPY omlx /opt/omlx-source/omlx
+COPY apps/omlx-cuda-helper /opt/omlx-source/apps/omlx-cuda-helper
+RUN pip install --no-cache-dir --no-deps /opt/omlx-source/apps/omlx-cuda-helper
+ENV PYTHONPATH=/opt/omlx-source
+# One BLAS thread per factorization worker: pip OpenBLAS oversubscribes the CPU otherwise.
+ENV OPENBLAS_NUM_THREADS=1
+# Full fp32 matmuls, as the helper's own processes run (supervisor.py). MLX's
+# CUDA backend otherwise uses TF32, and whether a batched matmul gets TF32
+# precision depends on its batch count, so splitting experts into ranges
+# changed trellis codes. MLX reads this once at startup.
+ENV MLX_ENABLE_TF32=0
+WORKDIR /data
+ENTRYPOINT ["omlx-cuda-helper", "quantize"]
