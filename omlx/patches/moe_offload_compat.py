@@ -159,6 +159,26 @@ def _inspect(path, signature):
     return True, ""
 
 
+def fused_experts_prefix(store, parent):
+    """The checkpoint name of a GLU parent's fused float experts, or None.
+
+    Hugging Face stores ``<parent>.experts.gate_up_proj`` and
+    ``<parent>.experts.down_proj``; the VLM loader renames
+    ``model.language_model.`` to ``language_model.model.``, and Qwen's adds
+    ``language_model.`` to text-only names."""
+    tail = parent.removeprefix("language_model.model.")
+    for prefix in (
+        parent,
+        f"model.language_model.{tail}",
+        parent.removeprefix("language_model."),
+    ):
+        if store.has(f"{prefix}.experts.gate_up_proj") and store.has(
+            f"{prefix}.experts.down_proj"
+        ):
+            return prefix
+    return None
+
+
 def oqh_switch_layout(raw, store):
     """Validate v2 routed layers and count each expert's pageable bytes."""
     count, hidden, intermediate, paths = trellis_offload.switch_geometry(raw)

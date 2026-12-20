@@ -56,7 +56,7 @@ from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
-from .moe_offload_compat import oqh_switch_layout
+from .moe_offload_compat import fused_experts_prefix, oqh_switch_layout
 from .moe_slot_cache import SlotCache
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ _DTYPES = {
     "I32": (np.int32, None),
     "U8": (np.uint8, None),
 }
+_FLOAT_DTYPES = ("BF16", "F16", "F32")
 
 
 def _minimum_experts(model_dir):
@@ -189,11 +190,24 @@ class CheckpointExpertStore:
             out_shape,
         )
 
-    def plan_expert(self, name: str, expert: int) -> _ReadPlan:
-        """Plan one expert's slab of a stacked ``[num_experts, ...]`` tensor."""
+    def plan_expert(
+        self, name: str, expert: int, rows: tuple[int, int] | None = None
+    ) -> _ReadPlan:
+        """Plan one expert's slab of a stacked ``[num_experts, ...]`` tensor.
+
+        ``rows`` limits the plan to the slab's rows ``[start, stop)``."""
         _, _, shape, _ = self._specs[name]
         slab = math.prod(shape[1:])
-        return self._plan(name, expert * slab, slab, shape[1:])
+        if rows is None:
+            return self._plan(name, expert * slab, slab, shape[1:])
+        start, stop = rows
+        width = math.prod(shape[2:])
+        return self._plan(
+            name,
+            expert * slab + start * width,
+            (stop - start) * width,
+            (stop - start, *shape[2:]),
+        )
 
     def plan_tensor(self, name: str) -> _ReadPlan:
         """Plan a whole tensor (per-expert checkpoint layouts)."""
@@ -238,35 +252,50 @@ class _GLUStoreView:
     ``[E, ...]``). Older ones store one tensor per expert under the GLU's
     parent (``<parent>.experts.<e>.gate_proj.weight``), which mlx-lm's
     ``sanitize()`` stacks at load — so the stacked names never exist in the
-    file. The view hides the difference from :class:`ExpertCache`.
+    file. Unquantized Hugging Face checkpoints fuse gate and up instead
+    (``<parent>.experts.gate_up_proj``, gate rows first, and
+    ``<parent>.experts.down_proj``, both ``[E, out, in]``), which the loader
+    splits by rows; a fused view reads each half's rows directly. The view
+    hides the difference from :class:`ExpertCache`.
     """
 
     def __init__(self, store: CheckpointExpertStore, prefix: str,
-                 per_expert: bool = False):
+                 per_expert: bool = False, fused: bool = False):
         self._store = store
-        self._prefix = prefix  # stacked: the GLU path; per-expert: its parent
+        # stacked: the GLU path; per-expert and fused: its parent
+        self._prefix = prefix
         self._per_expert = per_expert
+        self._fused = fused
 
     def reader(self):
         return self._store, _io_pool(), _io_batch()
 
     def _name(self, proj: str, field: str, expert: int) -> str:
+        if self._fused:
+            fused = "down_proj" if proj == "down_proj" else "gate_up_proj"
+            return f"{self._prefix}.experts.{fused}"
         if self._per_expert:
             return f"{self._prefix}.experts.{expert}.{proj}.{field}"
         return f"{self._prefix}.{proj}.{field}"
 
     def has(self, proj: str, field: str) -> bool:
+        if self._fused:
+            return field == "weight" and self._store.has(self._name(proj, field, 0))
         return self._store.has(self._name(proj, field, 0))
 
     def plan(self, proj: str, field: str, expert: int) -> _ReadPlan:
         if self._per_expert:
             return self._store.plan_tensor(self._name(proj, field, expert))
-        return self._store.plan_expert(self._name(proj, field, 0), expert)
+        name = self._name(proj, field, 0)
+        if not self._fused or proj == "down_proj":
+            return self._store.plan_expert(name, expert)
+        half = self._store.spec(name)[0][1] // 2
+        rows = (0, half) if proj == "gate_proj" else (half, 2 * half)
+        return self._store.plan_expert(name, expert, rows)
 
     def fetch(self, proj: str, field: str, expert: int) -> mx.array:
-        if self._per_expert:
-            return self._store.fetch_tensor(self._name(proj, field, expert))
-        return self._store.fetch_expert(self._name(proj, field, 0), expert)
+        plan = self.plan(proj, field, expert)
+        return self._store.to_mx(plan, self._store.read(plan))
 
 
 # One reader pool for the whole process. A miss is IO, not compute: the
@@ -405,15 +434,17 @@ class ExpertCache:
         }
         # Per-projection quantization metadata: mixed-bit checkpoints (e.g.
         # oQ profiles with 8-bit down_proj over 4-bit gate/up) are valid and
-        # must not inherit gate_proj's parameters.
+        # must not inherit gate_proj's parameters. None: floating-point experts.
         self.qparams = {
             name: (
-                getattr(glu, name).group_size,
-                getattr(glu, name).bits,
-                getattr(glu, name).mode,
+                (lin.group_size, lin.bits, lin.mode)
+                if _is_quantized_switch_linear(lin)
+                else None
             )
             for name in self.projs
+            for lin in (getattr(glu, name),)
         }
+        self.quantized = self.qparams["gate_proj"] is not None
         self.score = np.zeros(self.n_experts, dtype=np.float32)
         self._calls = 0
         self.hits = self.misses = 0
@@ -505,9 +536,10 @@ class ExpertCache:
         """Read plans for expert ``e``'s tensors, in slot-write order."""
         out = []
         for name in self.projs:
-            rb = self.resident[name][2]
+            _, rs, rb = self.resident[name]
             out.append((name, 0, self.disk.plan(name, "weight", e)))
-            out.append((name, 1, self.disk.plan(name, "scales", e)))
+            if rs is not None:
+                out.append((name, 1, self.disk.plan(name, "scales", e)))
             if rb is not None and self.disk.has(name, "biases"):
                 out.append((name, 2, self.disk.plan(name, "biases", e)))
         return out
@@ -680,6 +712,14 @@ class ExpertCache:
         # stock SwitchGLU's sort decision so the kernel choice — and with it
         # the numerics — matches the path the resident model would take.
         rw, rs, rb = self.resident[name]
+        if self.qparams[name] is None:
+            # The stock SwitchLinear's call.
+            return mx.gather_mm(
+                x,
+                rw.swapaxes(-1, -2),
+                rhs_indices=slots,
+                sorted_indices=sorted_indices,
+            )
         group_size, bits, mode = self.qparams[name]
         return mx.gather_qmm(
             x,
@@ -707,6 +747,16 @@ def _pad_floor(capacity: int) -> int:
 
 def _sorted_qmm(routes: int, experts: int) -> bool:
     return routes >= max(_SORT_MIN_ROUTES, _pad_floor(experts))
+
+
+def _sorts(cache: ExpertCache, routes: int) -> bool:
+    """The resident model's kernel choice for a call of ``routes`` routes.
+
+    gather_mm's output does not depend on the table size, so floating-point
+    experts follow the stock SwitchGLU's threshold alone."""
+    if cache.quantized:
+        return _sorted_qmm(routes, cache.n_experts)
+    return routes >= _SORT_MIN_ROUTES
 
 
 def _expert_route_chunks(
@@ -833,7 +883,7 @@ class OffloadSwitchGLU(nn.Module):
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        do_sort = _sorted_qmm(indices.size, c.n_experts)
+        do_sort = _sorts(c, indices.size)
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
@@ -943,7 +993,7 @@ class OffloadSwitchGLU(nn.Module):
         if len(set(ids)) <= c.capacity:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
-        do_sort = _sorted_qmm(indices.size, c.n_experts)
+        do_sort = _sorts(c, indices.size)
         out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
 
@@ -1060,46 +1110,63 @@ def _resolve_store_view(
     ``[E, ...]``. Per-expert scheme: one tensor per expert under the GLU's
     parent (``<parent>.experts.<e>.<proj>.<field>`` — the layout mlx-lm's
     ``sanitize()`` stacks at load, e.g. OLMoE / Qwen2-MoE conversions);
-    every expert's tensor is verified. Anything else — including layouts
-    that also rename the projections, like Mixtral's ``w1/w2/w3`` — is
-    reported for a graceful skip. Unknown storage dtypes are rejected here
-    so the failure mode stays "runs resident" instead of a fetch-time
-    KeyError mid-generation.
+    every expert's tensor is verified. Floating-point experts may also be
+    fused (``<parent>.experts.gate_up_proj``, see :class:`_GLUStoreView`).
+    Anything else — including layouts that also rename the projections,
+    like Mixtral's ``w1/w2/w3`` — is reported for a graceful skip. Unknown
+    storage dtypes are rejected here so the failure mode stays "runs
+    resident" instead of a fetch-time KeyError mid-generation.
     """
     if type(glu).__module__.startswith("omlx.patches.deepseek_v4"):
         return (
             None,
             "custom weighted expert kernels require a dedicated offload adapter",
         )
-    n = None
+    n = quantized = None
     fields_of: dict[str, list[str]] = {}
     for proj in _PROJS:
         lin = getattr(glu, proj, None)
-        if lin is None or not _is_quantized_switch_linear(lin):
-            return None, f"{proj} is not a QuantizedSwitchLinear"
+        if lin is None:
+            return None, f"{proj} is missing"
+        is_quantized = _is_quantized_switch_linear(lin)
+        if not is_quantized and type(lin).__name__ != "SwitchLinear":
+            return None, f"{proj} is not a SwitchLinear or QuantizedSwitchLinear"
+        if quantized is not None and is_quantized != quantized:
+            return None, "the projections mix quantized and floating-point experts"
+        quantized = is_quantized
         if "bias" in lin:
             return None, f"{proj} has per-expert bias (unsupported)"
         if lin.get("global_scale") is not None:
             # The slot matmul does not pass the NVFP4 tensor scale.
             return None, f"{proj} has an NVFP4 global_scale (unsupported)"
         n = lin["weight"].shape[0] if n is None else n
-        fields_of[proj] = ["weight", "scales"] + (
-            ["biases"] if lin.get("biases") is not None else []
+        fields_of[proj] = ["weight"] + (
+            ["scales"] + (["biases"] if lin.get("biases") is not None else [])
+            if quantized
+            else []
         )
 
     stacked = _GLUStoreView(store, path)
     parent = path.rsplit(".", 1)[0] if "." in path else ""
-    view = (
-        stacked
-        if stacked.has("gate_proj", "weight")
-        else _GLUStoreView(store, parent, per_expert=True)
-    )
+    fused = None if quantized else fused_experts_prefix(store, parent)
+    if stacked.has("gate_proj", "weight"):
+        view = stacked
+    elif fused is not None:
+        view = _GLUStoreView(store, fused, fused=True)
+    else:
+        view = _GLUStoreView(store, parent, per_expert=True)
+    dtypes = _DTYPES if quantized else _FLOAT_DTYPES
 
     for proj in _PROJS:
         lin = getattr(glu, proj)
         for field in fields_of[proj]:
             module_shape = tuple(lin[field].shape)
             if view is stacked:
+                checks = [(view._name(proj, field, 0), module_shape)]
+            elif view._fused:
+                if proj != "down_proj":
+                    rows, width = module_shape[1:]
+                    module_shape = (n, 2 * rows, width)
                 checks = [(view._name(proj, field, 0), module_shape)]
             else:
                 checks = [
@@ -1111,7 +1178,7 @@ def _resolve_store_view(
                 shape, dtype = store.spec(name)
                 if shape != want_shape:
                     return None, f"{name!r} shape {shape} != expected {want_shape}"
-                if dtype not in _DTYPES:
+                if dtype not in dtypes:
                     return None, f"{name!r} has unsupported dtype {dtype!r}"
     return view, None
 
