@@ -383,6 +383,9 @@ class OqhWriter:
         self._step_while(self._min_tiles)
         mx.clear_cache()
 
+    def output_prefix(self, prefix: str) -> str:
+        return self.refine.output_prefix(prefix)
+
     def spec(self, base: str):
         return self.refine.spec(base)
 
