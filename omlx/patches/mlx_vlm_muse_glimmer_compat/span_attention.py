@@ -23,6 +23,8 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
 from omlx.utils.hardware import get_gpu_core_count
 
+from .norm_kernels import on_metal
+
 GROUPS = (8, 16)
 MAX_ROWS = 32
 _PAGE = 32
@@ -392,13 +394,13 @@ def chunk_keys(keys: int, sites: int, units_per_core: int = _UNITS_PER_CORE) -> 
 
 
 def available() -> bool:
-    return mx.default_device() == mx.gpu and is_nax_available()
+    return on_metal() and is_nax_available()
 
 
 def takes(heads: int, kv_heads: int, width: int, dtype: mx.Dtype) -> bool:
     """Whether the kernels take this head layout, width and dtype on this GPU."""
     return (
-        mx.default_device() == mx.gpu
+        on_metal()
         and heads / kv_heads in GROUPS
         and width % 32 == 0
         and dtype in (mx.bfloat16, mx.float16)

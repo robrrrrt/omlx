@@ -123,12 +123,17 @@ def _kernel(pair: bool):
     )
 
 
+def on_metal() -> bool:
+    """True on a Metal GPU. On CUDA and the CPU the model takes its MLX ops."""
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
 def fits(x: mx.array) -> bool:
     return (
         x.dtype in (mx.bfloat16, mx.float16)
         # mlx: kernel inputs under 8 elements arrive in the constant address space
         and x.shape[-1] % 8 == 0
-        and mx.default_device() == mx.gpu
+        and on_metal()
     )
 
 
