@@ -6797,6 +6797,23 @@ def _imatrix_coverage_stalled(rounds: list[dict[str, Any]]) -> bool:
 _VLM_TEXT_PREFIX = "language_model."
 
 
+def _output_module_prefix(prefix: str, weight_map) -> str:
+    """The output's name for a calibration module prefix.
+
+    The walk names layers in the VLM layout. A text-only build can drop
+    that layout's language_model. prefix.
+    """
+    if not prefix.startswith(_VLM_TEXT_PREFIX):
+        return prefix
+    bare = prefix[len(_VLM_TEXT_PREFIX) :]
+    bare_seen = False
+    for key in weight_map:
+        if key.startswith(prefix):
+            return prefix
+        bare_seen = bare_seen or key.startswith(bare)
+    return bare if bare_seen else prefix
+
+
 def _lookup_imatrix_importance(
     imatrix: OQImatrixData | None,
     tensor_name: str,
@@ -12212,23 +12229,6 @@ class _OQRefineWriter:
                 continue
             self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
-    def output_prefix(self, prefix: str) -> str:
-        """The output's name for a calibration module prefix.
-
-        The walk names layers in the VLM layout. A text-only build can drop
-        that layout's language_model. prefix.
-        """
-        if not prefix.startswith(_VLM_TEXT_PREFIX):
-            return prefix
-        bare = prefix[len(_VLM_TEXT_PREFIX) :]
-        seen = bare_seen = False
-        for key in self.weight_map:
-            seen = seen or key.startswith(prefix)
-            bare_seen = bare_seen or key.startswith(bare)
-            if seen:
-                return prefix
-        return bare if bare_seen else prefix
-
     def spec(self, base: str) -> tuple[int, int] | None:
         for part in ("weight", "biases"):
             if f"{base}.{part}" not in self.weight_map:
@@ -12519,7 +12519,7 @@ def _refine_slots(
     skip=frozenset(),
 ) -> None:
     collector, complete = (held or {}).pop(id(block), (_OQGramCollector(skip), True))
-    prefix = writer.output_prefix(prefix)
+    prefix = _output_module_prefix(prefix, getattr(writer, "weight_map", ()))
     collector.install(block, name_prefix=prefix)
     modules = dict(collector._prefixed_modules)
     try:
