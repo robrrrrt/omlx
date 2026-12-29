@@ -3027,3 +3027,38 @@ def test_muse_glimmer_oqh_build_serves_trellis_linears(tmp_path, monkeypatch):
     monkeypatch.setattr(muse_glimmer_loading.utils, "load_processor", lambda *a, **kw: None)
     text_only, _ = muse_glimmer_loading.load_text_only(str(out), lazy=False)
     assert _rel(text_only(tokens[:1, :4]).logits, v2(tokens[:1, :4]).logits) < 1e-4
+
+
+def test_muse_glimmer_text_only_oqh_build_serves_trellis_linears(tmp_path, monkeypatch):
+    source, tokens = _tiny_muse_glimmer(tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    out = tmp_path / "oq3h"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        3,
+        hadamard=True,
+        text_only=True,
+        stream_calibration=True,
+        imatrix_num_samples=int(tokens.shape[0]),
+        imatrix_seq_length=int(tokens.shape[1]),
+        sensitivity_map_override={0: 1.0, 1: 1.0},
+    )
+    entries = json.loads((out / "config.json").read_text())[fmt.CONFIG_KEY]["tensors"]
+    report = json.loads((out / "oq_imatrix_report.json").read_text())
+    assert len(entries) == 16
+    assert all(k.startswith("model.layers.") for k in entries)
+    assert report["missing"] == []
+    from omlx.patches import muse_glimmer_loading
+
+    monkeypatch.setattr(muse_glimmer_loading.utils, "load_processor", lambda *a, **kw: None)
+    install_load_hook()
+    v2, _ = muse_glimmer_loading.load_text_only(str(out), lazy=False)
+    twin, _ = muse_glimmer_loading.load_text_only(
+        str(_decoded_twin(out, tmp_path / "twin")), lazy=False
+    )
+    assert isinstance(v2.language_model.model.layers[0].mlp.down_proj, TrellisLinear)
+    for ids in (tokens, tokens[:1, :1], tokens[:1, :8]):
+        assert _rel(v2(ids).logits, twin(ids).logits) < 0.05
